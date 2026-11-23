@@ -59,7 +59,7 @@ serverRequestCall s scq ccq = mask_ $ do
       build =
         U.ServerCall
           <$> peek call
-          <*> return ccq
+          <*> pure ccq
           <*> C.getAllMetadataArray md
           <*> (C.timeSpec <$> C.callDetailsGetDeadline cd)
           <*> (MethodName <$> C.callDetailsGetMethod cd)

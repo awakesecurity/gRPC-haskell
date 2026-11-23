@@ -19,7 +19,7 @@ import Control.Concurrent (
   threadDelay,
  )
 import Control.Concurrent.Async
-import Control.Exception (finally)
+import Control.Exception (finally, uninterruptibleMask_)
 import Control.Monad
 import Control.Monad.Managed
 import Data.ByteString (
@@ -30,6 +30,7 @@ import Data.ByteString (
 import Data.List (find)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
+import GHC.Conc (STM, retry)
 import GHC.Exts (fromList, toList)
 import Network.GRPC.LowLevel
 import qualified Network.GRPC.LowLevel.Call.Unregistered as U
@@ -38,7 +39,7 @@ import Network.GRPC.LowLevel.CompletionQueue (
   createCompletionQueue,
   shutdownCompletionQueue,
  )
-import Network.GRPC.LowLevel.CompletionQueue.Internal (maxWorkPushers)
+import Network.GRPC.LowLevel.CompletionQueue.Internal (timeoutSTM)
 import Network.GRPC.LowLevel.GRPC (startGRPC, stopGRPC, threadDelaySecs)
 import qualified Network.GRPC.LowLevel.Server.Unregistered as U
 import Network.GRPC.Unsafe (
@@ -99,6 +100,8 @@ lowLevelTests =
     , testStopServerWithPendingRequests
     , testDispatcherHoldsGRPC
     , testServerRequestInterruptible
+    , testTimeoutSTMUninterruptible
+    , testRecvInterruptible
     ]
 
 testGRPCBracket :: TestTree
@@ -697,9 +700,9 @@ testIdleStreams side nIdle =
                 void recv
               -- Not in a gRPC op: the client is the one blocked in recv.
               ClientRecv -> readMVar release
-            return (mempty, StatusOk, "")
+            pure (mempty, StatusOk, "")
           else void $ U.serverHandleNormalCall' s call mempty $ \_ _ ->
-            return ("pong", mempty, StatusOk, "")
+            pure ("pong", mempty, StatusOk, "")
       -- Keep the server up until the client is done.
       takeMVar clientDone
 
@@ -732,7 +735,7 @@ testIdleStreams side nIdle =
 
 testStopServerWithPendingRequests :: TestTree
 testStopServerWithPendingRequests =
-  testCase ("Server - stops with " ++ show maxWorkPushers ++ " pending requests") $ do
+  testCase ("Server - stops with " ++ show nPending ++ " pending requests") $ do
     pendingVar <- newEmptyMVar
     r <-
       timeout (20 * 10 ^ (6 :: Int)) $
@@ -740,8 +743,8 @@ testStopServerWithPendingRequests =
           TestServer defServerConf $ \s -> do
             -- No client ever connects, so every request stays pending.
             pending <-
-              replicateM maxWorkPushers $
-                async (U.withServerCall s (\_ -> return (Right ())))
+              replicateM nPending $
+                async (U.withServerCall s (\_ -> pure (Right ())))
             putMVar pendingVar pending
             -- Let the requests reach gRPC before the server is stopped.
             threadDelay 500000
@@ -749,6 +752,8 @@ testStopServerWithPendingRequests =
     pending <- takeMVar pendingVar
     mapM_ cancel pending
     r @?= Just ()
+  where
+    nPending = 100 :: Int
 
 -- | Each queue's dispatcher holds its own gRPC reference until it has destroyed
 -- the queue, so gRPC cannot be torn down while the dispatcher can still call
@@ -784,11 +789,11 @@ testServerRequestInterruptible =
                        )
   where
     server abandoned clientDone s = do
-      r <- timeout 1000000 (U.withServerCall s (\_ -> return (Right ())))
+      r <- timeout 1000000 (U.withServerCall s (\_ -> pure (Right ())))
       r @?= Nothing
       putMVar abandoned ()
       void $ U.serverHandleNormalCall s mempty $ \_ _ ->
-        return ("pong", mempty, StatusOk, "")
+        pure ("pong", mempty, StatusOk, "")
       takeMVar clientDone
 
     client abandoned clientDone c = do
@@ -797,9 +802,60 @@ testServerRequestInterruptible =
       second <- U.clientRequest c "/ping" 5 "" mempty
       putMVar clientDone ()
       case first of
-        Left (GRPCIOBadStatusCode StatusCancelled _) -> return ()
+        Left (GRPCIOBadStatusCode StatusCancelled _) -> pure ()
         _ -> assertFailure ("expected the first call to be cancelled, got: " ++ show first)
       fmap rspBody second @?= Right "pong"
+
+testTimeoutSTMUninterruptible :: TestTree
+testTimeoutSTMUninterruptible =
+  testCase "CompletionQueue - timed wait expires under uninterruptibleMask" $ do
+    expired <- async (uninterruptibleMask_ (timeoutSTM 200000 (retry :: STM ())))
+    r1 <- timeout 5000000 (wait expired)
+    r1 @?= Just Nothing
+    ready <- async (uninterruptibleMask_ (timeoutSTM 200000 (pure ())))
+    r2 <- timeout 5000000 (wait ready)
+    r2 @?= Just (Just ())
+
+-- | A thread blocked in 'recv' can be cancelled, and the batch it abandons
+-- still completes.
+--
+-- If the batch never completed, the client queue's dispatcher would not exit
+-- and would keep its gRPC reference, so gRPC would still be initialized at the
+-- end. Relies on the suite running sequentially.
+testRecvInterruptible :: TestTree
+testRecvInterruptible =
+  testCase "Client/Server - thread blocked in recv can be cancelled" $ do
+    parked <- newEmptyMVar
+    release <- newEmptyMVar
+    clientDone <- newEmptyMVar
+    void $
+      runTestServer (TestServer defServerConf (server release clientDone))
+        `concurrently` ( threadDelay 100000
+                           >> runTestClient (stdTestClient (client parked release clientDone))
+                       )
+    initialized <- grpcIsInitialized
+    assertBool "the abandoned batch kept gRPC initialized" (not initialized)
+  where
+    server release clientDone s = do
+      U.withServerCallAsync s $ \call ->
+        void $ U.serverRW s call mempty $ \_sc _recv _send -> do
+          readMVar release
+          pure (mempty, StatusOk, "")
+      takeMVar clientDone
+
+    client parked release clientDone c = do
+      rm <- clientRegisterMethodBiDiStreaming c "/idle"
+      stream <- async $
+        clientRW c rm 30 mempty $ \_cc _getMD recv _send _writesDone -> do
+          putMVar parked ()
+          void recv
+      takeMVar parked
+      -- Let the stream enter recv.
+      threadDelay 200000
+      r <-
+        timeout 5000000 (cancel stream)
+          `finally` (putMVar release () >> putMVar clientDone ())
+      r @?= Just ()
 
 --------------------------------------------------------------------------------
 -- Unregistered tests

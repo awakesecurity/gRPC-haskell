@@ -25,6 +25,7 @@ module Network.GRPC.LowLevel.CompletionQueue (
   Completion,
   startCompletion,
   awaitCompletion,
+  runCompletion,
   startBatch,
   channelCreateCall,
   TimeoutSeconds,
@@ -63,9 +64,8 @@ createCompletionQueue :: GRPC -> IO CompletionQueue
 createCompletionQueue _ = do
   unless rtsSupportsBoundThreads $
     throwIO (userError "createCompletionQueue: grpc-haskell requires the threaded RTS (-threaded)")
+
   mask_ $ do
-    -- A gRPC reference owned by the dispatcher, taken before the queue exists
-    -- and released only after the dispatcher destroys it. See 'startDispatcher'.
     C.grpcInit
     unsafeCQ <-
       C.grpcCompletionQueueCreateForNext C.reserved
@@ -73,7 +73,7 @@ createCompletionQueue _ = do
     currentPushers <- newTVarIO 0
     shuttingDown <- newTVarIO False
     dispatcherThread <- startDispatcher unsafeCQ
-    return CompletionQueue{..}
+    pure CompletionQueue{..}
 
 -- | Very simple wrapper around 'grpcCallStartBatch'. Throws 'GRPCIOShutdown'
 -- without calling 'grpcCallStartBatch' if the queue is shutting down.
@@ -152,7 +152,7 @@ serverRequestCall rm s scq ccq = mask_ $ do
   call <- malloc
   pay <-
     if payloadHandling (methodType rm) == C.SrmPayloadNone
-      then return nullPtr
+      then pure nullPtr
       else C.createReceivingByteBuffer
   meta <- C.metadataArrayCreate
   md <- peek meta
@@ -164,7 +164,7 @@ serverRequestCall rm s scq ccq = mask_ $ do
       build =
         ServerCall
           <$> peek call
-          <*> return ccq
+          <*> pure ccq
           <*> C.getAllMetadataArray md
           <*> extractPayload rm pay
           <*> convertDeadline dead
@@ -196,12 +196,14 @@ serverRegisterCompletionQueue :: C.Server -> CompletionQueue -> IO ()
 serverRegisterCompletionQueue server CompletionQueue{..} =
   C.grpcServerRegisterCompletionQueue server unsafeCQ C.reserved
 
--- | Starts shutting down the server. The returned 'Completion' is notified
--- once there are no more calls being serviced. Errors with 'GRPCIOShutdown'
--- without calling into gRPC if the queue is already shutting down.
+-- | Begin shutting down a server. The returned 'Completion' fires once every
+-- in-flight call has finished, after which the server can be destroyed.
 serverShutdownAndNotify ::
+  -- | The server to shut down.
   C.Server ->
+  -- | The queue to notify, which must outlive the shutdown.
   CompletionQueue ->
+  -- | 'GRPCIOShutdown' if the queue is already shutting down.
   IO (Either GRPCIOError Completion)
 serverShutdownAndNotify server cq@CompletionQueue{..} =
   startCompletion $ \tag ->

@@ -18,7 +18,7 @@ import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import Network.GRPC.LowLevel.CompletionQueue
 import Network.GRPC.LowLevel.GRPC
-import qualified Network.GRPC.Unsafe as C (Call)
+import qualified Network.GRPC.Unsafe as C (Call, grpcCallCancel, reserved)
 import qualified Network.GRPC.Unsafe.ByteBuffer as C
 import qualified Network.GRPC.Unsafe.Metadata as C
 import qualified Network.GRPC.Unsafe.Op as C
@@ -126,17 +126,21 @@ freeOpContext (OpRecvCloseOnServerContext pcancelled) =
 -- | Allocates an `OpArray` and a list of `OpContext`s from the given list of
 -- `Op`s.
 withOpArrayAndCtxts :: [Op] -> ((C.OpArray, [OpContext]) -> IO a) -> IO a
-withOpArrayAndCtxts ops = bracket setup teardown
-  where
-    setup = do
-      ctxts <- mapM createOpContext ops
-      let l = length ops
-      arr <- C.opArrayCreate l
-      sequence_ $ zipWith (setOpArray arr) [0 .. l - 1] ctxts
-      return (arr, ctxts)
-    teardown (arr, ctxts) = do
-      C.opArrayDestroy arr (length ctxts)
-      mapM_ freeOpContext ctxts
+withOpArrayAndCtxts ops =
+  bracket (createOpArrayAndCtxts ops) destroyOpArrayAndCtxts
+
+createOpArrayAndCtxts :: [Op] -> IO (C.OpArray, [OpContext])
+createOpArrayAndCtxts ops = do
+  ctxts <- mapM createOpContext ops
+  let l = length ops
+  arr <- C.opArrayCreate l
+  sequence_ $ zipWith (setOpArray arr) [0 .. l - 1] ctxts
+  pure (arr, ctxts)
+
+destroyOpArrayAndCtxts :: (C.OpArray, [OpContext]) -> IO ()
+destroyOpArrayAndCtxts (arr, ctxts) = do
+  C.opArrayDestroy arr (length ctxts)
+  mapM_ freeOpContext ctxts
 
 -- | Container holding GC-managed results for 'Op's which receive data.
 data OpRecvResult
@@ -190,7 +194,8 @@ resultFromOpContext _ = do
 
 -- | For a given call, run the given 'Op's on the given completion queue with
 -- the given tag. Blocks until the ops are complete or the deadline on the
--- associated call has been reached.
+-- associated call has been reached. The wait can be interrupted by an
+-- asynchronous exception, which cancels the call.
 -- TODO: now that we distinguish between different types
 -- of calls at the type level, we could try to limit the input 'Op's more
 -- appropriately. E.g., we don't use an 'OpRecvInitialMetadata' when receiving a
@@ -217,30 +222,20 @@ runOps ::
   [Op] ->
   IO (Either GRPCIOError [OpRecvResult])
 runOps call cq ops =
-  let l = length ops
-   in -- It is crucial to mask exceptions here. If we don’t do this, we can
-      -- run into the following situation:
-      --
-      -- 1. We allocate an OpContext, e.g., OpRecvMessageContext and the corresponding ByteBuffer.
-      -- 2. We pass the buffer to gRPC in startBatch.
-      -- 3. If we now get an exception we will free the ByteBuffer.
-      -- 4. gRPC can now end up writing to the freed ByteBuffer and we get a heap corruption.
-      withOpArrayAndCtxts ops $ \(opArray, contexts) -> mask_ $ do
-        grpcDebug $ "runOps: allocated op contexts: " ++ show contexts
-        ec <- startCompletion (startBatch cq call opArray l)
-        grpcDebug $
-          "runOps: called start_batch. callError: "
-            ++ either show (const "none") ec
-        case ec of
-          Left x -> return $ Left x
-          Right c -> do
-            ev <- awaitCompletion c Nothing
-            grpcDebug $ "runOps: awaitCompletion returned " ++ show ev
-            case ev of
-              Right () -> do
-                grpcDebug "runOps: got good op; starting."
-                fmap (Right . catMaybes) $ mapM resultFromOpContext contexts
-              Left err -> return $ Left err
+  -- gRPC may write to the op contexts' buffers until the batch completes, so
+  -- they must not be freed before then. 'runCompletion' frees them once the
+  -- batch's event has arrived, even if this thread is interrupted while
+  -- waiting. In that case the call is cancelled, so that the event arrives
+  -- promptly.
+  mask_ $ do
+    (opArray, contexts) <- createOpArrayAndCtxts ops
+    grpcDebug $ "runOps: allocated op contexts: " ++ show contexts
+    runCompletion
+      (destroyOpArrayAndCtxts (opArray, contexts))
+      (const (pure ()))
+      (startBatch cq call opArray (length ops))
+      (catMaybes <$> mapM resultFromOpContext contexts)
+      `onException` C.grpcCallCancel call C.reserved
 
 runOps' ::
   C.Call ->

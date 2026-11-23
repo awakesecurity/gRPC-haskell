@@ -33,7 +33,7 @@ import Control.Concurrent.STM.TVar (
   readTVarIO,
   writeTVar,
  )
-import Control.Exception (bracket, mask_, onException)
+import Control.Exception (bracket, bracketOnError)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Trans.Except
@@ -180,60 +180,57 @@ addPort server conf@ServerConfig{..} =
 
 startServer :: GRPC -> ServerConfig -> IO Server
 startServer grpc conf@ServerConfig{..} =
-  mask_ . C.withChannelArgs serverArgs $ \args -> do
-    let e = serverEndpoint conf
-    server <- C.grpcServerCreate args C.reserved
-    actualPort <- addPort server conf
-    when (unPort port > 0 && actualPort /= unPort port) $
-      error $
-        "Unable to bind port: " ++ show port
-    cq <- createCompletionQueue grpc
-    ccq <- createCompletionQueue grpc `onException` shutdownCompletionQueue cq
-    grpcDebug $ "startServer: server CQ: " ++ show cq
-    (ns, ss, cs, bs) <-
-      ( do
-          serverRegisterCompletionQueue server cq
+  C.withChannelArgs serverArgs $ \args ->
+    withQueueOnError $ \cq -> withQueueOnError $ \ccq -> do
+      let e = serverEndpoint conf
+      server <- C.grpcServerCreate args C.reserved
+      actualPort <- addPort server conf
+      when (unPort port > 0 && actualPort /= unPort port) $
+        error $
+          "Unable to bind port: " ++ show port
+      grpcDebug $ "startServer: server CQ: " ++ show cq
+      serverRegisterCompletionQueue server cq
 
-          -- Register methods according to their GRPCMethodType kind. It's a bit ugly
-          -- to partition them this way, but we get very convenient phantom typing
-          -- elsewhere by doing so.
-          -- TODO: change order of args so we can eta reduce.
-          ns <-
-            mapM
-              (\nm -> serverRegisterMethodNormal server nm e)
-              methodsToRegisterNormal
-          ss <-
-            mapM
-              (\nm -> serverRegisterMethodServerStreaming server nm e)
-              methodsToRegisterServerStreaming
-          cs <-
-            mapM
-              (\nm -> serverRegisterMethodClientStreaming server nm e)
-              methodsToRegisterClientStreaming
-          bs <-
-            mapM
-              (\nm -> serverRegisterMethodBiDiStreaming server nm e)
-              methodsToRegisterBiDiStreaming
-          C.grpcServerStart server
-          return (ns, ss, cs, bs)
-      )
-        `onException` (shutdownCompletionQueue cq >> shutdownCompletionQueue ccq)
-    forks <- newTVarIO S.empty
-    shutdown <- newTVarIO False
-    return $
-      Server
-        grpc
-        server
-        (Port actualPort)
-        cq
-        ccq
-        ns
-        ss
-        cs
-        bs
-        conf
-        forks
-        shutdown
+      -- Register methods according to their GRPCMethodType kind. It's a bit ugly
+      -- to partition them this way, but we get very convenient phantom typing
+      -- elsewhere by doing so.
+      -- TODO: change order of args so we can eta reduce.
+      ns <-
+        mapM
+          (\nm -> serverRegisterMethodNormal server nm e)
+          methodsToRegisterNormal
+      ss <-
+        mapM
+          (\nm -> serverRegisterMethodServerStreaming server nm e)
+          methodsToRegisterServerStreaming
+      cs <-
+        mapM
+          (\nm -> serverRegisterMethodClientStreaming server nm e)
+          methodsToRegisterClientStreaming
+      bs <-
+        mapM
+          (\nm -> serverRegisterMethodBiDiStreaming server nm e)
+          methodsToRegisterBiDiStreaming
+      C.grpcServerStart server
+      forks <- newTVarIO S.empty
+      shutdown <- newTVarIO False
+      pure $
+        Server
+          grpc
+          server
+          (Port actualPort)
+          cq
+          ccq
+          ns
+          ss
+          cs
+          bs
+          conf
+          forks
+          shutdown
+  where
+    withQueueOnError =
+      bracketOnError (createCompletionQueue grpc) shutdownCompletionQueue
 
 stopServer :: Server -> IO ()
 -- TODO: Do method handles need to be freed?
@@ -249,6 +246,7 @@ stopServer Server{unsafeServer = s, ..} = do
   shutdownCQ serverCQ
   shutdownCQ serverCallCQ
   where
+    shutdownCQ :: CompletionQueue -> IO ()
     shutdownCQ scq = do
       shutdownResult <- shutdownCompletionQueue scq
       case shutdownResult of
@@ -256,19 +254,23 @@ stopServer Server{unsafeServer = s, ..} = do
           putStrLn "Warning: completion queue didn't shut down."
           putStrLn "Trying to stop server anyway."
         Right _ -> return ()
+
+    shutdownNotify :: CompletionQueue -> IO ()
     shutdownNotify scq = do
       started <- serverShutdownAndNotify s scq
       grpcDebug "called serverShutdownAndNotify; waiting."
       shutdownEvent <- case started of
-        Left err -> return (Left err)
-        Right c -> awaitCompletion c (Just 30)
+        Left err -> pure (Left err)
+        Right c -> awaitCompletion c 30
       grpcDebug $ "shutdownNotify: got shutdown event" ++ show shutdownEvent
       case shutdownEvent of
         -- This case occurs when the queue is already in the 'shuttingDown'
         -- state, implying we already tried to shut down.
         Left GRPCIOShutdown -> error "Called stopServer twice!"
         Left _ -> error "Failed to stop server."
-        Right _ -> return ()
+        Right _ -> pure ()
+
+    cleanupForks :: IO ()
     cleanupForks = do
       atomically $ writeTVar serverShuttingDown True
       liveForks <- readTVarIO outstandingForks

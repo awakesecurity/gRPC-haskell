@@ -1,23 +1,26 @@
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE RecordWildCards #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 
 module Network.GRPC.LowLevel.CompletionQueue.Internal where
 
-import Control.Concurrent.Async (Async, async, waitCatch)
-import Control.Concurrent.MVar (
-  MVar,
-  newEmptyMVar,
-  readMVar,
-  tryPutMVar,
+import Control.Concurrent.Async (Async, async, waitCatchSTM)
+import Control.Concurrent.STM (STM, atomically, check, orElse, throwSTM)
+import Control.Concurrent.STM.TMVar (
+  TMVar,
+  newEmptyTMVarIO,
+  readTMVar,
+  tryPutTMVar,
  )
-import Control.Concurrent.STM (atomically, check, retry)
 import Control.Concurrent.STM.TVar (
   TVar,
   modifyTVar',
   readTVar,
+  registerDelay,
   swapTVar,
-  writeTVar,
  )
 import Control.Exception (
+  ErrorCall (..),
   SomeException,
   bracket,
   catch,
@@ -42,173 +45,192 @@ import Foreign.Storable (peek)
 import Network.GRPC.LowLevel.GRPC
 import qualified Network.GRPC.Unsafe as C
 import qualified Network.GRPC.Unsafe.Time as C
-import System.Timeout (timeout)
 
--- NOTE: each 'CompletionQueue' is read by exactly one thread, its dispatcher
--- (see 'startDispatcher'), which loops on grpc_completion_queue_next.
---
--- Every operation is tagged with a 'StablePtr' to a fresh 'MVar' (see
--- 'startCompletion'). When the operation completes, the dispatcher puts the
--- event into the 'MVar' and frees the 'StablePtr'. The thread that started the
--- operation waits for the event in the 'MVar' (see 'awaitCompletion'). Any
--- number of threads can wait at once.
---
--- To shut down (see 'shutdownCompletionQueue'):
--- 1. Set the shuttingDown 'TVar' to 'True'. When this is set, no new work can
---    be pushed onto the queue.
--- 2. Wait until no threads are pushing, as counted by 'currentPushers', then
---    call grpc_completion_queue_shutdown.
--- 3. gRPC delivers every outstanding event before next reports that the queue
---    has shut down. The dispatcher then destroys the queue, releases the gRPC
---    reference it holds (taken with grpc_init in 'createCompletionQueue'), and
---    completes 'dispatcherThread'. Holding that reference keeps gRPC alive for
---    as long as the dispatcher can call into it, even if shutdown timed out.
+--------------------------------------------------------------------------------
 
--- TODO: 'currentPushers' currently imposes an arbitrary limit on the number of
--- concurrent pushers to the CQ, but I don't know what the limit should be set
--- to. I haven't found any documentation that suggests there is a limit imposed
--- by the gRPC library, but there might be. Need to investigate further.
+timeoutSTM :: Int -> STM a -> IO (Maybe a)
+timeoutSTM usecs act = do
+  expired <- registerDelay usecs
+  atomically $
+    (Just <$> act) `orElse` (Nothing <$ (readTVar expired >>= check))
 
--- | Wraps the state necessary to use a gRPC completion queue. Completion queues
--- are used to wait for batches gRPC operations ('Op's) to finish running, as
--- well as wait for various other operations, such as server shutdown, pinging,
--- checking to see if we've been disconnected, and so forth.
+-- CompletionQueue -------------------------------------------------------------
+
+-- | A gRPC completion queue drained by a single dispatcher thread, so that any
+-- number of threads can wait on their own operations concurrently.
 data CompletionQueue = CompletionQueue
   { unsafeCQ :: C.CompletionQueue
-  -- ^ All access to this field must be
-  -- guarded by a check of 'shuttingDown'.
+  -- ^ The underlying queue. Invalid once the dispatcher has finished.
   , currentPushers :: TVar Int
-  -- ^ Used to prevent new work from
-  -- being pushed onto the queue when
-  -- the queue begins to shut down.
+  -- ^ The number of threads inside 'withPermission'. Shutdown waits for this
+  -- to reach zero, since gRPC forbids starting operations after shutdown.
   , shuttingDown :: TVar Bool
-  -- ^ Used to prevent new work from
-  -- being pushed onto the queue when
-  -- the queue begins to shut down.
+  -- ^ Set once shutdown begins, so 'withPermission' refuses new operations.
   , dispatcherThread :: Async ()
-  -- ^ The dispatcher, which completes once the
-  -- queue has been drained and destroyed.
+  -- ^ The thread running 'startDispatcher'.
   }
 
-instance Show CompletionQueue where show = show . unsafeCQ
+instance Show CompletionQueue where
+  show = show . unsafeCQ
 
 type TimeoutSeconds = Int
 
 -- | Safely brackets an operation that pushes work onto the given
 -- 'CompletionQueue'.
 withPermission ::
+  forall a.
   CompletionQueue ->
   IO (Either GRPCIOError a) ->
   IO (Either GRPCIOError a)
-withPermission cq act = bracket acquire release $ \gotResource ->
-  if gotResource then act else return (Left GRPCIOShutdown)
+withPermission cq act = bracket acquire release run
   where
+    acquire :: IO Bool
     acquire = atomically $ do
       isShuttingDown <- readTVar (shuttingDown cq)
-      unless isShuttingDown $ do
-        currCount <- readTVar (currentPushers cq)
-        if currCount < maxWorkPushers
-          then writeTVar (currentPushers cq) (currCount + 1)
-          else retry
+      unless isShuttingDown $
+        modifyTVar' (currentPushers cq) (+ 1)
       return (not isShuttingDown)
+
+    release :: Bool -> IO ()
     release gotResource =
       when gotResource $
         atomically $
           modifyTVar' (currentPushers cq) (subtract 1)
 
-type CompletionVar = MVar (Either (C.Event -> IO ()) C.Event)
+    run :: Bool -> IO (Either GRPCIOError a)
+    run gotResource
+      | gotResource = act
+      | otherwise = pure (Left GRPCIOShutdown)
 
--- | A tag handed to gRPC, plus the variable the dispatcher fills with its
--- event.
+-- | Where the dispatcher and a waiting thread meet. Holds the event if it
+-- arrives first, or the waiter's abandon handler if the waiter gives up first;
+-- whichever side writes second is responsible for the event.
+type CompletionVar = TMVar (Either (C.Event -> IO ()) C.Event)
+
+-- | An operation started with 'startCompletion' whose event is yet to be
+-- awaited.
 data Completion = Completion
   { completionTag :: C.Tag
+    -- ^ A 'StablePtr' to 'completionVar', freed by the dispatcher on delivery.
   , completionVar :: CompletionVar
+    -- ^ Filled by the dispatcher when the event arrives.
   }
 
-readEvent :: Completion -> IO C.Event
+-- | Wait for the event of a 'Completion'. Throws 'ErrorCall' if the
+-- 'Completion' was abandoned by an interrupted 'awaitCompletionOr'.
+readEvent :: Completion -> STM C.Event
 readEvent Completion{..} =
-  either (const (error "readEvent: abandoned")) id <$> readMVar completionVar
+  readTMVar completionVar
+    >>= either (const (throwSTM (ErrorCall "readEvent: abandoned"))) pure
 
--- | Creates a fresh tag and starts an operation with it. The tag is a
--- 'StablePtr' to a fresh 'MVar', which the dispatcher fills with the
--- operation's event (and frees the 'StablePtr') once gRPC posts the tag.
---
--- If @start@ returns 'Left' or throws, gRPC never saw the tag, so no event will
--- come and the 'StablePtr' is freed here.
---
--- This runs under 'mask_'. The only interruptible point in the callers'
--- @start@ actions is the STM 'retry' in 'withPermission', which happens before
--- gRPC sees the tag; once the foreign call has accepted it, nothing
--- interruptible runs before this returns.
+-- | Start an operation whose event will be delivered to the returned
+-- 'Completion'. If the operation fails to start, gRPC will never return its
+-- tag, so the tag is freed here instead of by the dispatcher.
 startCompletion ::
+  -- | Start the operation with the given tag.
   (C.Tag -> IO (Either GRPCIOError ())) ->
+  -- | The error if the operation fails to start.
   IO (Either GRPCIOError Completion)
 startCompletion start = mask_ $ do
-  var <- newEmptyMVar
+  var <- newEmptyTMVarIO
   sp <- newStablePtr var
   let tag = C.Tag (castStablePtrToPtr sp)
-  grpcDebug $ "startCompletion: starting operation with tag=" ++ show tag
-  r <- start tag `onException` freeStablePtr sp
+  r <-
+    (grpcDebug ("startCompletion: starting operation with tag=" ++ show tag) >> start tag)
+      `onException` freeStablePtr sp
   case r of
     Left err -> do
       freeStablePtr sp
-      return (Left err)
-    Right () -> return (Right (Completion tag var))
+      pure (Left err)
+    Right () -> pure (Right (Completion tag var))
 
--- | Waits for the event of an operation started with 'startCompletion'.
---
--- With @Nothing@, blocks uninterruptibly until the event arrives. Callers such
--- as 'Network.GRPC.LowLevel.Op.runOps' rely on this to keep buffers alive
--- while gRPC can still write to them. When doing client ops, the wait will end
--- when the deadline associated with the 'ClientCall' expires.
---
--- With @Just n@, waits at most @n@ seconds and returns 'GRPCIOTimeout' if the
--- event has not arrived; the same 'Completion' can then be awaited again.
+-- | Waits at most the given number of seconds for the event of an operation
+-- started with 'startCompletion', and returns 'GRPCIOTimeout' if it has not
+-- arrived; the same 'Completion' can then be awaited again. The limit holds
+-- whatever the caller's masking state.
 awaitCompletion ::
   Completion ->
-  Maybe TimeoutSeconds ->
+  TimeoutSeconds ->
   IO (Either GRPCIOError ())
-awaitCompletion c@Completion{..} mwait = do
+awaitCompletion c@Completion{..} secs = do
+  mev <- timeoutSTM (secs * 10 ^ (6 :: Int)) (readEvent c)
   grpcDebug $
-    "awaitCompletion: waiting for tag="
+    "awaitCompletion: tag="
       ++ show completionTag
-      ++ ",mwait="
-      ++ show mwait
-  mev <- case mwait of
-    Nothing -> Just <$> uninterruptibleMask_ (readEvent c)
-    Just n -> timeout (n * 10 ^ (6 :: Int)) (readEvent c)
-  grpcDebug $ "awaitCompletion finished: " ++ show mev
+      ++ ",secs="
+      ++ show secs
+      ++ " finished: "
+      ++ show mev
   pure (maybe (Left GRPCIOTimeout) eventResult mev)
 
 awaitCompletionOr :: Completion -> (C.Event -> IO ()) -> IO (Either GRPCIOError ())
 awaitCompletionOr c@Completion{..} abandon = do
-  ev <- readEvent c `onException` do
-    gaveUp <- tryPutMVar completionVar (Left abandon)
-    unless gaveUp (readEvent c >>= abandon)
+  ev <- atomically (readEvent c) `onException` do
+    prior <- atomically (putOrRead completionVar (Left abandon))
+    case prior of
+      Just (Right arrived) -> abandon arrived
+      _ -> pure ()
   pure (eventResult ev)
+
+putOrRead :: TMVar a -> a -> STM (Maybe a)
+putOrRead var x = do
+  stored <- tryPutTMVar var x
+  if stored
+    then pure Nothing
+    else Just <$> readTMVar var
 
 eventResult :: C.Event -> Either GRPCIOError ()
 eventResult ev
   | isEventSuccessful ev = Right ()
   | otherwise = eventToError ev
 
-requestCall ::
-  CompletionQueue ->
-  Ptr C.Call ->
+-- | Start an operation, wait for its event, and read out its result. The
+-- buffers are freed exactly once, and never before the event arrives, even if
+-- the waiting thread is interrupted. Must be called with asynchronous
+-- exceptions masked.
+runCompletion ::
+  -- | Free the buffers handed to gRPC.
   IO () ->
-  (C.Tag -> IO C.CallError) ->
+  -- | Run on the event of an operation whose waiting thread was interrupted,
+  -- before the buffers are freed. Must not block.
+  (C.Event -> IO ()) ->
+  -- | Start the operation with the given tag.
+  (C.Tag -> IO (Either GRPCIOError ())) ->
+  -- | Read the result out of the buffers.
   IO a ->
+  -- | The error if the operation fails to start or its event reports failure.
   IO (Either GRPCIOError a)
-requestCall scq call release request build = do
-  started <-
-    startCompletion (\tag -> withPermission scq (throwIfCallError <$> request tag))
-      `onException` release
+runCompletion release abandoned start build = do
+  started <- startCompletion start `onException` release
   case started of
-    Left e -> release >> return (Left e)
+    Left e -> Left e <$ release
     Right c -> do
-      r <- awaitCompletionOr c (\ev -> cancelArrived ev call `finally` release)
-      grpcDebug ("serverRequestCall: awaitCompletion finished: " ++ show r)
+      r <- awaitCompletionOr c (\ev -> abandoned ev `finally` release)
       traverse (const build) r `finally` release
+
+-- | Request a server's next incoming call, and wait for it to arrive. If the
+-- waiting thread is interrupted, a call that arrives afterwards is cancelled.
+-- Like 'runCompletion', this must be called with asynchronous exceptions
+-- masked.
+requestCall ::
+  -- | The server's completion queue.
+  CompletionQueue ->
+  -- | Where gRPC stores the new call.
+  Ptr C.Call ->
+  -- | Free the buffers handed to gRPC, including the call pointer.
+  IO () ->
+  -- | Start the request with the given tag.
+  (C.Tag -> IO C.CallError) ->
+  -- | Read the result out of the buffers.
+  IO a ->
+  -- | 'GRPCIOShutdown' if the queue is shutting down, or 'GRPCIOCallError'
+  -- if gRPC rejects the request.
+  IO (Either GRPCIOError a)
+requestCall scq call release request =
+  runCompletion
+    release
+    (\ev -> cancelArrived ev call)
+    (\tag -> withPermission scq (throwIfCallError <$> request tag))
 
 abandonFailed :: SomeException -> IO ()
 abandonFailed e = grpcDebug ("dispatcher: abandon threw: " ++ show e)
@@ -234,42 +256,29 @@ isEventSuccessful :: C.Event -> Bool
 isEventSuccessful (C.Event C.OpComplete True _) = True
 isEventSuccessful _ = False
 
-maxWorkPushers :: Int
-maxWorkPushers = 100 -- TODO: figure out what this should be.
+-- Dispatcher ------------------------------------------------------------------
 
---------------------------------------------------------------------------------
--- Dispatcher
-
--- | Forks the dispatcher thread for a queue. The dispatcher takes over the
--- gRPC reference that 'createCompletionQueue' acquired for it (with
--- grpc_init). It runs until the queue has been shut down and drained, then
--- destroys the queue, releases that reference, and completes.
---
--- Because gRPC's init/shutdown calls are reference-counted, holding the
--- reference until then means gRPC cannot be torn down while the dispatcher can
--- still call into it, even if 'shutdownCompletionQueue' timed out and the user
--- has already called 'Network.GRPC.LowLevel.GRPC.stopGRPC'.
---
--- If the dispatcher throws, it is restarted; it only exits once the queue
--- reports shutdown.
+-- | Start the thread that delivers events from the given queue. The
+-- 'dispatcher' is restarted if it throws, since without it every waiting
+-- thread would block forever. Once the queue has drained, the thread destroys
+-- it and releases gRPC.
 startDispatcher :: C.CompletionQueue -> IO (Async ())
-startDispatcher cq =
-  -- Masked so that nothing can kill the dispatcher: it only ever blocks inside
-  -- the foreign call to grpc_completion_queue_next.
-  async . mask_ $
-    fix (\again -> try (dispatcher cq) >>= either (restart again) return)
-      >> C.grpcCompletionQueueDestroy cq
-      >> C.grpcShutdown
-  where
-    restart :: IO () -> SomeException -> IO ()
-    restart again _ = again
+startDispatcher cq = async $ do
+  fix $ \again -> do
+    result <- try (dispatcher cq) :: IO (Either SomeException ())
+    case result of
+      Left _ -> again
+      Right () -> pure ()
+  C.grpcCompletionQueueDestroy cq
+  C.grpcShutdown
 
--- | Reads events from the queue and delivers each one to the 'MVar' its tag
--- points to, until the queue reports that it has shut down. Must be the only
--- reader of the queue.
+-- | Deliver events from the given queue to their 'Completion's until the queue
+-- shuts down. If the waiter has already given up, its abandon handler runs
+-- here instead, with exceptions logged so they cannot stop delivery.
 dispatcher :: C.CompletionQueue -> IO ()
 dispatcher cq = C.withInfiniteDeadline loop
   where
+    loop :: C.CTimeSpecPtr -> IO ()
     loop deadline = do
       ev <- C.grpcCompletionQueueNext cq deadline C.reserved
       case C.eventCompletionType ev of
@@ -280,20 +289,18 @@ dispatcher cq = C.withInfiniteDeadline loop
           unless (p == nullPtr) $ do
             let sp = castPtrToStablePtr p :: StablePtr CompletionVar
             var <- deRefStablePtr sp
-            delivered <- tryPutMVar var (Right ev)
+            prior <- atomically (putOrRead var (Right ev))
             freeStablePtr sp
-            unless delivered $
-              readMVar var >>= either (\abandon -> abandon ev `catch` abandonFailed) (const (return ()))
+            case prior of
+              Just (Left abandon) -> abandon ev `catch` abandonFailed
+              _ -> pure ()
           grpcDebug $ "dispatcher: delivered " ++ show ev
           loop deadline
 
--- | Shuts down the completion queue. No new work can be pushed onto the queue
--- after this is called. The dispatcher destroys the queue once every operation
--- already in flight has completed. Errors with 'GRPCIOShutdownFailure' if that
--- doesn't happen within 5 seconds; in that case the queue is still destroyed
--- if and when the outstanding operations do complete. Until then the
--- dispatcher keeps its gRPC reference, so gRPC stays initialized even if
--- 'Network.GRPC.LowLevel.GRPC.stopGRPC' is called in the meantime.
+-- | Shut down the queue and wait up to 5 seconds for the dispatcher to drain
+-- it, returning 'GRPCIOShutdownFailure' if it does not. Operations already
+-- inside 'withPermission' are allowed to start first, since gRPC forbids
+-- starting them after shutdown. Calling this more than once is safe.
 shutdownCompletionQueue :: CompletionQueue -> IO (Either GRPCIOError ())
 shutdownCompletionQueue CompletionQueue{..} = do
   uninterruptibleMask_ $ do
@@ -301,8 +308,8 @@ shutdownCompletionQueue CompletionQueue{..} = do
     unless alreadyShuttingDown $ do
       atomically $ readTVar currentPushers >>= check . (== 0)
       C.grpcCompletionQueueShutdown unsafeCQ
-  res <- timeout (5 * 10 ^ (6 :: Int)) (waitCatch dispatcherThread)
+  res <- timeoutSTM (5 * 10 ^ (6 :: Int)) (waitCatchSTM dispatcherThread)
   grpcDebug $ "Got CQ dispatcher shutdown result of: " ++ show res
-  return $ case res of
+  pure $ case res of
     Nothing -> Left GRPCIOShutdownFailure
     Just _ -> Right ()

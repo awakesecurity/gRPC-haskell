@@ -53,7 +53,7 @@ withServerCallAsync ::
   (ServerCall -> IO ()) ->
   IO ()
 withServerCallAsync s f = mask $ \unmask ->
-  unmask (serverCreateCall s) >>= \case
+  serverCreateCall s >>= \case
     Left e -> do
       grpcDebug $ "withServerCallAsync: call error: " ++ show e
       return ()
