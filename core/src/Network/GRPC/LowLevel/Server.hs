@@ -181,59 +181,64 @@ addPort server conf@ServerConfig{..} =
 startServer :: GRPC -> ServerConfig -> IO Server
 startServer grpc conf@ServerConfig{..} =
   C.withChannelArgs serverArgs $ \args ->
-    withQueueOnError $ \cq -> withQueueOnError $ \ccq -> do
-      let e = serverEndpoint conf
-      server <- C.grpcServerCreate args C.reserved
-      actualPort <- addPort server conf
-      when (unPort port > 0 && actualPort /= unPort port) $
-        error $
-          "Unable to bind port: " ++ show port
-      grpcDebug $ "startServer: server CQ: " ++ show cq
-      serverRegisterCompletionQueue server cq
+    withQueueOnError $ \cq ->
+      withQueueOnError $ \ccq ->
+        withServerOnError args $ \server -> do
+          let e = serverEndpoint conf
+          actualPort <- addPort server conf
+          when (unPort port > 0 && actualPort /= unPort port) $
+            error $
+              "Unable to bind port: " ++ show port
+          grpcDebug $ "startServer: server CQ: " ++ show cq
+          serverRegisterCompletionQueue server cq
 
-      -- Register methods according to their GRPCMethodType kind. It's a bit ugly
-      -- to partition them this way, but we get very convenient phantom typing
-      -- elsewhere by doing so.
-      -- TODO: change order of args so we can eta reduce.
-      ns <-
-        mapM
-          (\nm -> serverRegisterMethodNormal server nm e)
-          methodsToRegisterNormal
-      ss <-
-        mapM
-          (\nm -> serverRegisterMethodServerStreaming server nm e)
-          methodsToRegisterServerStreaming
-      cs <-
-        mapM
-          (\nm -> serverRegisterMethodClientStreaming server nm e)
-          methodsToRegisterClientStreaming
-      bs <-
-        mapM
-          (\nm -> serverRegisterMethodBiDiStreaming server nm e)
-          methodsToRegisterBiDiStreaming
-      C.grpcServerStart server
-      forks <- newTVarIO S.empty
-      shutdown <- newTVarIO False
-      pure $
-        Server
-          grpc
-          server
-          (Port actualPort)
-          cq
-          ccq
-          ns
-          ss
-          cs
-          bs
-          conf
-          forks
-          shutdown
+          -- Register methods according to their GRPCMethodType kind. It's a bit ugly
+          -- to partition them this way, but we get very convenient phantom typing
+          -- elsewhere by doing so.
+          -- TODO: change order of args so we can eta reduce.
+          ns <-
+            mapM
+              (\nm -> serverRegisterMethodNormal server nm e)
+              methodsToRegisterNormal
+          ss <-
+            mapM
+              (\nm -> serverRegisterMethodServerStreaming server nm e)
+              methodsToRegisterServerStreaming
+          cs <-
+            mapM
+              (\nm -> serverRegisterMethodClientStreaming server nm e)
+              methodsToRegisterClientStreaming
+          bs <-
+            mapM
+              (\nm -> serverRegisterMethodBiDiStreaming server nm e)
+              methodsToRegisterBiDiStreaming
+          forks <- newTVarIO S.empty
+          shutdown <- newTVarIO False
+          C.grpcServerStart server
+          pure $
+            Server
+              grpc
+              server
+              (Port actualPort)
+              cq
+              ccq
+              ns
+              ss
+              cs
+              bs
+              conf
+              forks
+              shutdown
   where
+    withQueueOnError :: (CompletionQueue -> IO a) -> IO a
     withQueueOnError =
       bracketOnError (createCompletionQueue grpc) shutdownCompletionQueue
 
+    withServerOnError :: C.GrpcChannelArgs -> (C.Server -> IO a) -> IO a
+    withServerOnError args =
+      bracketOnError (C.grpcServerCreate args C.reserved) C.grpcServerDestroy
+
 stopServer :: Server -> IO ()
--- TODO: Do method handles need to be freed?
 stopServer Server{unsafeServer = s, ..} = do
   grpcDebug "stopServer: calling shutdownNotify."
   shutdownNotify serverCQ
@@ -264,8 +269,8 @@ stopServer Server{unsafeServer = s, ..} = do
         Right c -> awaitCompletion c 30
       grpcDebug $ "shutdownNotify: got shutdown event" ++ show shutdownEvent
       case shutdownEvent of
-        -- This case occurs when the queue is already in the 'shuttingDown'
-        -- state, implying we already tried to shut down.
+        -- This case occurs when the queue is already shutting down, implying
+        -- we already tried to shut down.
         Left GRPCIOShutdown -> error "Called stopServer twice!"
         Left _ -> error "Failed to stop server."
         Right _ -> pure ()

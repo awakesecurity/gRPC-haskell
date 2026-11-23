@@ -12,7 +12,7 @@
 module Network.GRPC.LowLevel.Client where
 
 import Control.Concurrent.MVar
-import Control.Exception (bracket)
+import Control.Exception (bracket, bracketOnError)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Trans.Except
@@ -109,10 +109,10 @@ createChannel ClientConfig{..} chanargs =
 
 createClient :: GRPC -> ClientConfig -> IO Client
 createClient grpc clientConfig =
-  C.withChannelArgs (clientArgs clientConfig) $ \chanargs -> do
-    clientChannel <- createChannel clientConfig chanargs
-    clientCQ <- createCompletionQueue grpc
-    return Client{..}
+  C.withChannelArgs (clientArgs clientConfig) $ \chanargs ->
+    bracketOnError (createChannel clientConfig chanargs) C.grpcChannelDestroy $ \clientChannel -> do
+      clientCQ <- createCompletionQueue grpc
+      pure Client{..}
 
 destroyClient :: Client -> IO ()
 destroyClient Client{..} = do

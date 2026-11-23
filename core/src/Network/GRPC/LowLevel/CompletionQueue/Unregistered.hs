@@ -8,8 +8,6 @@
 
 module Network.GRPC.LowLevel.CompletionQueue.Unregistered where
 
-import Control.Exception (mask_)
-import Foreign.Marshal.Alloc (free, malloc)
 import Foreign.Storable (peek)
 import Network.GRPC.LowLevel.Call
 import qualified Network.GRPC.LowLevel.Call.Unregistered as U
@@ -50,28 +48,25 @@ serverRequestCall ::
   -- | call CQ
   CompletionQueue ->
   IO (Either GRPCIOError U.ServerCall)
-serverRequestCall s scq ccq = mask_ $ do
-  call <- malloc
-  meta <- C.metadataArrayCreate
-  cd <- C.createCallDetails
-  md <- peek meta
-  let release = free call >> C.metadataArrayDestroy meta >> C.destroyCallDetails cd
-      build =
-        U.ServerCall
-          <$> peek call
-          <*> pure ccq
-          <*> C.getAllMetadataArray md
-          <*> (C.timeSpec <$> C.callDetailsGetDeadline cd)
-          <*> (MethodName <$> C.callDetailsGetMethod cd)
-          <*> (Host <$> C.callDetailsGetHost cd)
-  requestCall
-    scq
-    call
-    release
-    ( \tag -> do
-        dbug $ "registering call for tag=" ++ show tag
-        C.grpcServerRequestCall s call cd md (unsafeCQ ccq) (unsafeCQ scq) tag
-    )
-    build
+serverRequestCall s scq ccq = requestCall scq request build
   where
+    request :: C.RequestCall -> C.Tag -> IO C.CallError
+    request rc tag = do
+      dbug $ "registering call for tag=" ++ show tag
+      call <- C.requestCallGetCall rc
+      cd <- C.requestCallGetDetails rc
+      md <- C.requestCallGetMetadata rc
+      C.grpcServerRequestCall s call cd md (unsafeCQ ccq) (unsafeCQ scq) tag
+
+    build :: C.RequestCall -> IO U.ServerCall
+    build rc = do
+      cd <- C.requestCallGetDetails rc
+      U.ServerCall
+        <$> (peek =<< C.requestCallGetCall rc)
+        <*> pure ccq
+        <*> (C.getAllMetadataArray =<< C.requestCallGetMetadata rc)
+        <*> (C.timeSpec <$> C.callDetailsGetDeadline cd)
+        <*> (MethodName <$> C.callDetailsGetMethod cd)
+        <*> (Host <$> C.callDetailsGetHost cd)
+
     dbug = grpcDebug . ("serverRequestCall(U): " ++)

@@ -41,8 +41,7 @@ import Control.Concurrent.STM.TVar (newTVarIO)
 import Control.Exception (bracket, mask_, onException, throwIO)
 import Control.Monad (unless)
 import Data.List (intersperse)
-import Foreign.Marshal.Alloc (free, malloc)
-import Foreign.Ptr (nullPtr)
+import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
 import Network.GRPC.LowLevel.Call
 import Network.GRPC.LowLevel.CompletionQueue.Internal
@@ -65,28 +64,24 @@ createCompletionQueue _ = do
   unless rtsSupportsBoundThreads $
     throwIO (userError "createCompletionQueue: grpc-haskell requires the threaded RTS (-threaded)")
 
+  pushers <- newTVarIO (Accepting 0)
+
   mask_ $ do
     C.grpcInit
-    unsafeCQ <-
-      C.grpcCompletionQueueCreateForNext C.reserved
-        `onException` C.grpcShutdown
-    currentPushers <- newTVarIO 0
-    shuttingDown <- newTVarIO False
+    unsafeCQ <- C.grpcCompletionQueueCreateForNext C.reserved `onException` C.grpcShutdown
     dispatcherThread <- startDispatcher unsafeCQ
     pure CompletionQueue{..}
 
--- | Very simple wrapper around 'grpcCallStartBatch'. Throws 'GRPCIOShutdown'
--- without calling 'grpcCallStartBatch' if the queue is shutting down.
--- Throws 'CallError' if 'grpcCallStartBatch' returns a non-OK code.
+-- | Very simple wrapper around 'grpcCallStartBatch'. Returns
+-- 'GRPCIOCallError' if 'grpcCallStartBatch' returns a non-OK code.
 startBatch ::
-  CompletionQueue ->
   C.Call ->
   C.OpArray ->
   Int ->
   C.Tag ->
   IO (Either GRPCIOError ())
-startBatch cq call opArray opArraySize tag =
-  withPermission cq $ fmap throwIfCallError $ do
+startBatch call opArray opArraySize tag =
+  fmap throwIfCallError $ do
     grpcDebug $
       "startBatch: calling grpc_call_start_batch with pointers: "
         ++ show call
@@ -137,6 +132,7 @@ channelCreateCall
 
 -- | Create the call object to handle a registered call.
 serverRequestCall ::
+  forall mt.
   RegisteredMethod mt ->
   C.Server ->
   -- | server CQ
@@ -144,51 +140,41 @@ serverRequestCall ::
   -- | call CQ
   CompletionQueue ->
   IO (Either GRPCIOError (ServerCall (MethodPayload mt)))
-serverRequestCall rm s scq ccq = mask_ $ do
-  -- NB: The method type dictates whether or not a payload is present, according
-  -- to the payloadHandling function. We do not allocate a buffer for the
-  -- payload when it is not present.
-  dead <- malloc
-  call <- malloc
-  pay <-
-    if payloadHandling (methodType rm) == C.SrmPayloadNone
-      then pure nullPtr
-      else C.createReceivingByteBuffer
-  meta <- C.metadataArrayCreate
-  md <- peek meta
-  let release = do
-        free call
-        free dead
-        C.metadataArrayDestroy meta
-        unless (pay == nullPtr) (C.destroyReceivingByteBuffer pay)
-      build =
-        ServerCall
-          <$> peek call
-          <*> pure ccq
-          <*> C.getAllMetadataArray md
-          <*> extractPayload rm pay
-          <*> convertDeadline dead
-  requestCall
-    scq
-    call
-    release
-    ( \tag -> do
-        dbug $ "registering call for tag=" ++ show tag
-        C.grpcServerRequestRegisteredCall
-          s
-          (methodHandle rm)
-          call
-          dead
-          md
-          pay
-          (unsafeCQ ccq)
-          (unsafeCQ scq)
-          tag
-    )
-    build
+serverRequestCall rm s scq ccq = requestCall scq request build
   where
+    payload :: C.RequestCall -> IO (Ptr C.ByteBuffer)
+    payload rc
+      | payloadHandling (methodType rm) == C.SrmPayloadNone = pure nullPtr
+      | otherwise = C.requestCallGetPayload rc
+
+    request :: C.RequestCall -> C.Tag -> IO C.CallError
+    request rc tag = do
+      dbug $ "registering call for tag=" ++ show tag
+      call <- C.requestCallGetCall rc
+      dead <- C.requestCallGetDeadline rc
+      md <- C.requestCallGetMetadata rc
+      pay <- payload rc
+      C.grpcServerRequestRegisteredCall
+        s
+        (methodHandle rm)
+        call
+        dead
+        md
+        pay
+        (unsafeCQ ccq)
+        (unsafeCQ scq)
+        tag
+
+    build :: C.RequestCall -> IO (ServerCall (MethodPayload mt))
+    build rc =
+      ServerCall
+        <$> (peek =<< C.requestCallGetCall rc)
+        <*> pure ccq
+        <*> (C.getAllMetadataArray =<< C.requestCallGetMetadata rc)
+        <*> (extractPayload rm =<< payload rc)
+        <*> (C.timeSpec <$> (peek =<< C.requestCallGetDeadline rc))
+
     dbug = grpcDebug . ("serverRequestCall(R): " ++)
-    convertDeadline timeSpecPtr = C.timeSpec <$> peek timeSpecPtr
 
 -- | Register the server's completion queue. Must be done before the server is
 -- started.
@@ -206,6 +192,5 @@ serverShutdownAndNotify ::
   -- | 'GRPCIOShutdown' if the queue is already shutting down.
   IO (Either GRPCIOError Completion)
 serverShutdownAndNotify server cq@CompletionQueue{..} =
-  startCompletion $ \tag ->
-    withPermission cq $
-      Right () <$ C.grpcServerShutdownAndNotify server unsafeCQ tag
+  startCompletion cq $ \tag ->
+    Right () <$ C.grpcServerShutdownAndNotify server unsafeCQ tag

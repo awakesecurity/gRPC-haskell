@@ -47,7 +47,6 @@ import Network.GRPC.Unsafe (
   grpcCppVersionMinor,
   grpcIsInitialized,
  )
-import Network.GRPC.Unsafe.Constants (maxCompletionQueuePluckers)
 import qualified Pipes as P
 import System.Timeout (timeout)
 import Test.Tasty
@@ -90,13 +89,9 @@ lowLevelTests =
     , testServerStreamingUnregistered
     , testBiDiStreaming
     , testBiDiStreamingUnregistered
-    , -- The number of blocked operations per completion queue must not be
-      -- capped by gRPC's limit on concurrent pluckers.
-      testIdleStreams ServerRecv (maxCompletionQueuePluckers - 1)
-    , testIdleStreams ServerRecv maxCompletionQueuePluckers
-    , testIdleStreams ServerRecv (4 * maxCompletionQueuePluckers)
-    , testIdleStreams ClientRecv maxCompletionQueuePluckers
-    , testIdleStreams ClientRecv (4 * maxCompletionQueuePluckers)
+    , -- Any number of operations can be blocked on a completion queue at once.
+      testIdleStreams ServerRecv 24
+    , testIdleStreams ClientRecv 24
     , testStopServerWithPendingRequests
     , testDispatcherHoldsGRPC
     , testServerRequestInterruptible

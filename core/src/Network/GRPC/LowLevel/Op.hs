@@ -227,15 +227,17 @@ runOps call cq ops =
   -- batch's event has arrived, even if this thread is interrupted while
   -- waiting. In that case the call is cancelled, so that the event arrives
   -- promptly.
-  mask_ $ do
-    (opArray, contexts) <- createOpArrayAndCtxts ops
-    grpcDebug $ "runOps: allocated op contexts: " ++ show contexts
-    runCompletion
-      (destroyOpArrayAndCtxts (opArray, contexts))
-      (const (pure ()))
-      (startBatch cq call opArray (length ops))
-      (catMaybes <$> mapM resultFromOpContext contexts)
-      `onException` C.grpcCallCancel call C.reserved
+  runCompletion
+    cq
+    (createOpArrayAndCtxts ops)
+    destroyOpArrayAndCtxts
+    (\_ _ -> pure ())
+    ( \(opArray, contexts) tag -> do
+        grpcDebug ("runOps: allocated op contexts: " ++ show contexts)
+        startBatch call opArray (length ops) tag
+    )
+    (\(_, contexts) -> catMaybes <$> mapM resultFromOpContext contexts)
+    `onException` C.grpcCallCancel call C.reserved
 
 runOps' ::
   C.Call ->
