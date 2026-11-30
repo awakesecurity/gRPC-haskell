@@ -38,7 +38,7 @@ where
 
 import Control.Concurrent (rtsSupportsBoundThreads)
 import Control.Concurrent.STM.TVar (newTVarIO)
-import Control.Exception (bracket, mask_, onException, throwIO)
+import Control.Exception (bracket, onException, throwIO)
 import Control.Monad (unless)
 import Data.List (intersperse)
 import Foreign.Ptr (Ptr, nullPtr)
@@ -66,11 +66,10 @@ createCompletionQueue _ = do
 
   pushers <- newTVarIO (Accepting 0)
 
-  mask_ $ do
-    C.grpcInit
-    unsafeCQ <- C.grpcCompletionQueueCreateForNext C.reserved `onException` C.grpcShutdown
-    dispatcherThread <- startDispatcher unsafeCQ
-    pure CompletionQueue{..}
+  C.grpcInit
+  unsafeCQ <- C.grpcCompletionQueueCreateForNext C.reserved `onException` C.grpcShutdown
+  dispatcherThread <- startDispatcher unsafeCQ
+  pure CompletionQueue{..}
 
 -- | Very simple wrapper around 'grpcCallStartBatch'. Returns
 -- 'GRPCIOCallError' if 'grpcCallStartBatch' returns a non-OK code.

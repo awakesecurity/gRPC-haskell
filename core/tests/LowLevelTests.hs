@@ -19,7 +19,7 @@ import Control.Concurrent (
   threadDelay,
  )
 import Control.Concurrent.Async
-import Control.Exception (finally, uninterruptibleMask_)
+import Control.Exception (evaluate, finally, uninterruptibleMask_)
 import Control.Monad
 import Control.Monad.Managed
 import Data.ByteString (
@@ -30,6 +30,7 @@ import Data.ByteString (
 import Data.List (find)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
+import Foreign.StablePtr (castStablePtrToPtr, freeStablePtr, newStablePtr)
 import GHC.Conc (STM, retry)
 import GHC.Exts (fromList, toList)
 import Network.GRPC.LowLevel
@@ -38,10 +39,16 @@ import qualified Network.GRPC.LowLevel.Client.Unregistered as U
 import Network.GRPC.LowLevel.CompletionQueue (
   createCompletionQueue,
   shutdownCompletionQueue,
+  startCompletion,
  )
-import Network.GRPC.LowLevel.CompletionQueue.Internal (timeoutSTM)
+import Network.GRPC.LowLevel.CompletionQueue.Internal (
+  CompletionQueue (..),
+  timeoutSTM,
+ )
 import Network.GRPC.LowLevel.GRPC (startGRPC, stopGRPC, threadDelaySecs)
 import qualified Network.GRPC.LowLevel.Server.Unregistered as U
+import qualified Network.GRPC.Unsafe as C
+import qualified Network.GRPC.Unsafe.ChannelArgs as C
 import Network.GRPC.Unsafe (
   grpcCppVersionMajor,
   grpcCppVersionMinor,
@@ -97,6 +104,7 @@ lowLevelTests =
     , testServerRequestInterruptible
     , testTimeoutSTMUninterruptible
     , testRecvInterruptible
+    , testStartCompletionInterrupted
     ]
 
 testGRPCBracket :: TestTree
@@ -851,6 +859,34 @@ testRecvInterruptible =
         timeout 5000000 (cancel stream)
           `finally` (putMVar release () >> putMVar clientDone ())
       r @?= Just ()
+
+testStartCompletionInterrupted :: TestTree
+testStartCompletionInterrupted =
+  testCase "CompletionQueue - interrupted start leaves the tag's StablePtr to the dispatcher" $
+    withGRPC $ \g -> do
+      cq <- createCompletionQueue g
+      server <- C.withChannelArgs [] $ \args -> C.grpcServerCreate args C.reserved
+      entered <- newEmptyMVar
+      let start tag = do
+            void (C.grpcServerShutdownAndNotify server (unsafeCQ cq) tag)
+            putMVar entered ()
+            spin
+            pure (Right ())
+      op <- async (startCompletion cq start)
+      takeMVar entered
+      cancel op
+      shutdownRes <- shutdownCompletionQueue cq
+      C.grpcServerDestroy server
+      shutdownRes @?= Right ()
+      a <- newStablePtr 'a'
+      b <- newStablePtr 'b'
+      assertBool "two live StablePtrs share an address" (castStablePtrToPtr a /= castStablePtrToPtr b)
+      freeStablePtr a
+      freeStablePtr b
+  where
+    spin = do
+      n <- evaluate (length (show (enumFromTo (1 :: Int) 4000000)))
+      when (n < 0) (fail "unreachable")
 
 --------------------------------------------------------------------------------
 -- Unregistered tests

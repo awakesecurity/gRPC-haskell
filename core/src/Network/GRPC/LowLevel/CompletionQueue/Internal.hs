@@ -28,7 +28,6 @@ import Control.Exception (
   mask_,
   onException,
   try,
-  uninterruptibleMask_,
  )
 import Control.Monad
 import Foreign.Ptr (Ptr, nullPtr)
@@ -145,18 +144,29 @@ startCompletion ::
   -- | 'GRPCIOShutdown' if the queue is shutting down, or the error if the
   -- operation fails to start.
   IO (Either GRPCIOError Completion)
-startCompletion cq start = mask_ $ withPermission cq $ do
+startCompletion cq start = withPermission cq $ do
   var <- newEmptyTMVarIO
-  sp <- newStablePtr var
-  let tag = C.Tag (castStablePtrToPtr sp)
-  r <-
-    (grpcDebug ("startCompletion: starting operation with tag=" ++ show tag) >> start tag)
-      `onException` freeStablePtr sp
-  case r of
-    Left err -> do
-      freeStablePtr sp
-      pure (Left err)
-    Right () -> pure (Right (Completion tag var))
+  mask_ $ do
+    tag <- newCompletionTag var
+    r <- startTag tag `onException` freeCompletionTag tag
+    case r of
+      Left err -> do
+        freeCompletionTag tag
+        pure (Left err)
+      Right () ->
+        pure (Right (Completion tag var))
+  where
+    startTag :: C.Tag -> IO (Either GRPCIOError ())
+    startTag tag = do
+      grpcDebug ("startCompletion: starting operation with tag=" ++ show tag)
+      start tag
+
+newCompletionTag :: CompletionVar -> IO C.Tag
+newCompletionTag var = C.Tag . castStablePtrToPtr <$> newStablePtr var
+
+freeCompletionTag :: C.Tag -> IO ()
+freeCompletionTag (C.Tag p) =
+  freeStablePtr (castPtrToStablePtr p :: StablePtr CompletionVar)
 
 -- | Waits at most the given number of seconds for the event of an operation
 -- started with 'startCompletion', and returns 'GRPCIOTimeout' if it has not
@@ -322,16 +332,22 @@ dispatcher cq = C.withInfiniteDeadline loop
           loop deadline
 
 -- | Shut down the queue and wait up to 5 seconds for the dispatcher to drain
--- it, returning 'GRPCIOShutdownFailure' if it does not. Operations already
--- inside 'withPermission' are allowed to start first, since gRPC forbids
+-- it, returning 'GRPCIOShutdownFailure' if it does not. New operations are
+-- refused only once no thread is inside 'withPermission', since gRPC forbids
 -- starting them after shutdown. Calling this more than once is safe.
 shutdownCompletionQueue :: CompletionQueue -> IO (Either GRPCIOError ())
 shutdownCompletionQueue CompletionQueue{..} = do
-  uninterruptibleMask_ $ do
-    alreadyShuttingDown <- atomically (stateTVar pushers drain)
-    unless alreadyShuttingDown $ do
-      atomically $ readTVar pushers >>= check . (== Draining 0)
-      C.grpcCompletionQueueShutdown unsafeCQ
+  mask_ $ do
+    shouldShutdown <- atomically $ do
+      alreadyShuttingDown <- stateTVar pushers drain
+
+      unless alreadyShuttingDown $ do
+        n <- readTVar pushers
+        check (n == Draining 0)
+      pure (not alreadyShuttingDown)
+
+    when shouldShutdown (C.grpcCompletionQueueShutdown unsafeCQ)
+
   res <- timeoutSTM (5 * 10 ^ (6 :: Int)) (waitCatchSTM dispatcherThread)
   grpcDebug $ "Got CQ dispatcher shutdown result of: " ++ show res
   pure $ case res of
