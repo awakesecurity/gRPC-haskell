@@ -340,8 +340,8 @@ grpc_haskell_request_call* request_call_create(void){
 }
 
 void request_call_destroy(grpc_haskell_request_call* rc){
-  grpc_byte_buffer_destroy(rc->payload);
   grpc_call_details_destroy(&rc->details);
+  grpc_byte_buffer_destroy(rc->payload);
   grpc_metadata_array_destroy(&rc->metadata);
   grpc_haskell_free("request_call_destroy", rc);
 }

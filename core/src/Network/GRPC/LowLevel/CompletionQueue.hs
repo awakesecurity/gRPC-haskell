@@ -61,6 +61,9 @@ withCompletionQueue grpc =
 
 createCompletionQueue :: GRPC -> IO CompletionQueue
 createCompletionQueue _ = do
+  -- 'rtsSupportsBoundThreads' is 'True' only on the threaded RTS. The
+  -- dispatcher blocks in a foreign call to @grpc_completion_queue_next@, which
+  -- on the non-threaded RTS would block every Haskell thread.
   unless rtsSupportsBoundThreads $
     throwIO (userError "createCompletionQueue: grpc-haskell requires the threaded RTS (-threaded)")
 

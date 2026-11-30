@@ -177,6 +177,10 @@ awaitCompletion ::
   TimeoutSeconds ->
   IO (Either GRPCIOError ())
 awaitCompletion c@Completion{..} secs = do
+  -- 'readEvent' throws only if @c@ holds a 'Left'. A 'Left' is stored only by
+  -- 'awaitCompletionOr', when its wait is interrupted. The 'Completion's
+  -- awaited here come from 'serverShutdownAndNotify' and are never passed to
+  -- 'awaitCompletionOr', so @c@ never holds a 'Left'.
   mev <- timeoutSTM (secs * 10 ^ (6 :: Int)) (readEvent c)
   grpcDebug $
     "awaitCompletion: tag="
@@ -189,6 +193,9 @@ awaitCompletion c@Completion{..} secs = do
 
 awaitCompletionOr :: Completion -> (C.Event -> IO ()) -> IO (Either GRPCIOError ())
 awaitCompletionOr c@Completion{..} abandon = do
+  -- 'readEvent' throws only if @c@ holds a 'Left'. Only the handler below
+  -- stores one, and it runs after this wait has ended. 'runCompletion' awaits
+  -- each 'Completion' once, so this wait never sees a 'Left'.
   ev <- atomically (readEvent c) `onException` do
     prior <- atomically (putOrRead completionVar (Left abandon))
     case prior of
