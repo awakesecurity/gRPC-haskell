@@ -33,7 +33,7 @@ import Control.Concurrent.STM.TVar (
   readTVarIO,
   writeTVar,
  )
-import Control.Exception (bracket, bracketOnError)
+import Control.Exception (bracket, bracketOnError, throwIO)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Trans.Except
@@ -42,6 +42,7 @@ import qualified Data.ByteString as B
 import qualified Data.Set as S
 import Network.GRPC.LowLevel.Call
 import Network.GRPC.LowLevel.CompletionQueue (
+  Completion,
   CompletionQueue,
   awaitCompletion,
   createCompletionQueue,
@@ -241,15 +242,9 @@ startServer grpc conf@ServerConfig{..} =
 stopServer :: Server -> IO ()
 stopServer Server{unsafeServer = s, ..} = do
   grpcDebug "stopServer: calling shutdownNotify."
-  shutdownNotify serverCQ
-  grpcDebug "stopServer: cancelling all calls."
-  C.grpcServerCancelAllCalls s
-  cleanupForks
-  grpcDebug "stopServer: call grpc_server_destroy."
-  C.grpcServerDestroy s
-  grpcDebug "stopServer: shutting down CQ."
-  shutdownCQ serverCQ
-  shutdownCQ serverCallCQ
+  bracket (serverShutdownAndNotify s serverCQ) (mapM_ forceShutdown) $ \case
+    Left e -> throwIO e
+    Right c -> void (awaitCompletion c 30)
   where
     shutdownCQ :: CompletionQueue -> IO ()
     shutdownCQ scq = do
@@ -260,20 +255,19 @@ stopServer Server{unsafeServer = s, ..} = do
           putStrLn "Trying to stop server anyway."
         Right _ -> return ()
 
-    shutdownNotify :: CompletionQueue -> IO ()
-    shutdownNotify scq = do
-      started <- serverShutdownAndNotify s scq
-      grpcDebug "called serverShutdownAndNotify; waiting."
-      shutdownEvent <- case started of
-        Left err -> pure (Left err)
-        Right c -> awaitCompletion c 30
-      grpcDebug $ "shutdownNotify: got shutdown event" ++ show shutdownEvent
-      case shutdownEvent of
-        -- This case occurs when the queue is already shutting down, implying
-        -- we already tried to shut down.
-        Left GRPCIOShutdown -> error "Called stopServer twice!"
+    forceShutdown :: Completion -> IO ()
+    forceShutdown c = do
+      grpcDebug "stopServer: cancelling all calls."
+      C.grpcServerCancelAllCalls s
+      cleanupForks
+      awaitCompletion c 30 >>= \case
         Left _ -> error "Failed to stop server."
-        Right _ -> pure ()
+        Right _ -> do
+          grpcDebug "stopServer: call grpc_server_destroy."
+          C.grpcServerDestroy s
+          grpcDebug "stopServer: shutting down CQ."
+          shutdownCQ serverCQ
+          shutdownCQ serverCallCQ
 
     cleanupForks :: IO ()
     cleanupForks = do
