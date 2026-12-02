@@ -24,6 +24,7 @@ import Control.Concurrent (
 import Control.Concurrent.STM (
   atomically,
   check,
+  retry,
  )
 import Control.Concurrent.STM.TVar (
   TVar,
@@ -33,7 +34,8 @@ import Control.Concurrent.STM.TVar (
   readTVarIO,
   writeTVar,
  )
-import Control.Exception (bracket)
+import Control.Concurrent.Async (async, wait)
+import Control.Exception (bracket, bracketOnError, mask, onException)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Trans.Except
@@ -42,9 +44,10 @@ import qualified Data.ByteString as B
 import qualified Data.Set as S
 import Network.GRPC.LowLevel.Call
 import Network.GRPC.LowLevel.CompletionQueue (
+  Completion,
   CompletionQueue,
+  awaitCompletion,
   createCompletionQueue,
-  pluck,
   serverRegisterCompletionQueue,
   serverRequestCall,
   serverShutdownAndNotify,
@@ -101,16 +104,18 @@ forkServer Server{..} f = do
       -- ids in the set when handlers cleanup ahead of the insertion, and a
       -- subsequent deadlock in stopServer. We can use a dead-list instead if we
       -- need something more performant.
-      ready <- newTVarIO False
-      tid <- forkFinally (atomically (check =<< readTVar ready) >> f) cleanup
+      ready <- newTVarIO Nothing
+      tid <- forkFinally (atomically (maybe retry pure =<< readTVar ready) >>= (`when` f)) cleanup
 
-      atomically $ do
-        modifyTVar' outstandingForks (S.insert tid)
-        modifyTVar' ready (const True)
+      registered <- atomically $ do
+        stopping <- readTVar serverShuttingDown
+        unless stopping (modifyTVar' outstandingForks (S.insert tid))
+        writeTVar ready (Just (not stopping))
+        pure (not stopping)
 
       debug
 
-      return True
+      return registered
   where
     cleanup _ = do
       tid <- myThreadId
@@ -180,70 +185,98 @@ addPort server conf@ServerConfig{..} =
 
 startServer :: GRPC -> ServerConfig -> IO Server
 startServer grpc conf@ServerConfig{..} =
-  C.withChannelArgs serverArgs $ \args -> do
-    let e = serverEndpoint conf
-    server <- C.grpcServerCreate args C.reserved
-    actualPort <- addPort server conf
-    when (unPort port > 0 && actualPort /= unPort port) $
-      error $
-        "Unable to bind port: " ++ show port
-    cq <- createCompletionQueue grpc
-    grpcDebug $ "startServer: server CQ: " ++ show cq
-    serverRegisterCompletionQueue server cq
+  C.withChannelArgs serverArgs $ \args ->
+    withQueueOnError $ \cq ->
+      withQueueOnError $ \ccq ->
+        withServerOnError args $ \server -> do
+          let e = serverEndpoint conf
+          actualPort <- addPort server conf
+          when (unPort port > 0 && actualPort /= unPort port) $
+            error $
+              "Unable to bind port: " ++ show port
+          grpcDebug $ "startServer: server CQ: " ++ show cq
+          serverRegisterCompletionQueue server cq
 
-    -- Register methods according to their GRPCMethodType kind. It's a bit ugly
-    -- to partition them this way, but we get very convenient phantom typing
-    -- elsewhere by doing so.
-    -- TODO: change order of args so we can eta reduce.
-    ns <-
-      mapM
-        (\nm -> serverRegisterMethodNormal server nm e)
-        methodsToRegisterNormal
-    ss <-
-      mapM
-        (\nm -> serverRegisterMethodServerStreaming server nm e)
-        methodsToRegisterServerStreaming
-    cs <-
-      mapM
-        (\nm -> serverRegisterMethodClientStreaming server nm e)
-        methodsToRegisterClientStreaming
-    bs <-
-      mapM
-        (\nm -> serverRegisterMethodBiDiStreaming server nm e)
-        methodsToRegisterBiDiStreaming
-    C.grpcServerStart server
-    forks <- newTVarIO S.empty
-    shutdown <- newTVarIO False
-    ccq <- createCompletionQueue grpc
-    return $
-      Server
-        grpc
-        server
-        (Port actualPort)
-        cq
-        ccq
-        ns
-        ss
-        cs
-        bs
-        conf
-        forks
-        shutdown
+          -- Register methods according to their GRPCMethodType kind. It's a bit ugly
+          -- to partition them this way, but we get very convenient phantom typing
+          -- elsewhere by doing so.
+          -- TODO: change order of args so we can eta reduce.
+          ns <-
+            mapM
+              (\nm -> serverRegisterMethodNormal server nm e)
+              methodsToRegisterNormal
+          ss <-
+            mapM
+              (\nm -> serverRegisterMethodServerStreaming server nm e)
+              methodsToRegisterServerStreaming
+          cs <-
+            mapM
+              (\nm -> serverRegisterMethodClientStreaming server nm e)
+              methodsToRegisterClientStreaming
+          bs <-
+            mapM
+              (\nm -> serverRegisterMethodBiDiStreaming server nm e)
+              methodsToRegisterBiDiStreaming
+          forks <- newTVarIO S.empty
+          shutdown <- newTVarIO False
+          C.grpcServerStart server
+          pure $
+            Server
+              grpc
+              server
+              (Port actualPort)
+              cq
+              ccq
+              ns
+              ss
+              cs
+              bs
+              conf
+              forks
+              shutdown
+  where
+    withQueueOnError :: (CompletionQueue -> IO a) -> IO a
+    withQueueOnError =
+      bracketOnError (createCompletionQueue grpc) shutdownCompletionQueue
+
+    withServerOnError :: C.GrpcChannelArgs -> (C.Server -> IO a) -> IO a
+    withServerOnError args =
+      bracketOnError (C.grpcServerCreate args C.reserved) C.grpcServerDestroy
 
 stopServer :: Server -> IO ()
--- TODO: Do method handles need to be freed?
-stopServer Server{unsafeServer = s, ..} = do
-  grpcDebug "stopServer: calling shutdownNotify."
-  shutdownNotify serverCQ
-  grpcDebug "stopServer: cancelling all calls."
-  C.grpcServerCancelAllCalls s
-  cleanupForks
-  grpcDebug "stopServer: call grpc_server_destroy."
-  C.grpcServerDestroy s
-  grpcDebug "stopServer: shutting down CQ."
-  shutdownCQ serverCQ
-  shutdownCQ serverCallCQ
+stopServer Server{unsafeServer = s, ..} =
+  mask $ \restore -> do
+    shutdown <- startShutdown
+    restore (void (awaitCompletion shutdown 30))
+      `onException` async (teardown shutdown)
+    restore . wait =<< async (teardown shutdown)
   where
+    teardown :: Completion -> IO ()
+    teardown shutdown = do
+      grpcDebug "stopServer: cancelling all calls."
+      C.grpcServerCancelAllCalls s
+      cleanupForks
+      awaitShutdown shutdown
+      grpcDebug "stopServer: call grpc_server_destroy."
+      C.grpcServerDestroy s
+      grpcDebug "stopServer: shutting down CQ."
+      shutdownCQ serverCQ
+      shutdownCQ serverCallCQ
+
+    startShutdown :: IO Completion
+    startShutdown =
+      serverShutdownAndNotify s serverCQ >>= \case
+        Left GRPCIOShutdown -> error "Called stopServer twice!"
+        Left _ -> error "Failed to stop server."
+        Right c -> pure c
+
+    awaitShutdown :: Completion -> IO ()
+    awaitShutdown c =
+      awaitCompletion c 30 >>= \case
+        Left _ -> error "Failed to stop server."
+        Right () -> pure ()
+
+    shutdownCQ :: CompletionQueue -> IO ()
     shutdownCQ scq = do
       shutdownResult <- shutdownCompletionQueue scq
       case shutdownResult of
@@ -251,18 +284,8 @@ stopServer Server{unsafeServer = s, ..} = do
           putStrLn "Warning: completion queue didn't shut down."
           putStrLn "Trying to stop server anyway."
         Right _ -> return ()
-    shutdownNotify scq = do
-      let shutdownTag = C.tag 0
-      serverShutdownAndNotify s scq shutdownTag
-      grpcDebug "called serverShutdownAndNotify; plucking."
-      shutdownEvent <- pluck scq shutdownTag (Just 30)
-      grpcDebug $ "shutdownNotify: got shutdown event" ++ show shutdownEvent
-      case shutdownEvent of
-        -- This case occurs when we pluck but the queue is already in the
-        -- 'shuttingDown' state, implying we already tried to shut down.
-        Left GRPCIOShutdown -> error "Called stopServer twice!"
-        Left _ -> error "Failed to stop server."
-        Right _ -> return ()
+
+    cleanupForks :: IO ()
     cleanupForks = do
       atomically $ writeTVar serverShuttingDown True
       liveForks <- readTVarIO outstandingForks

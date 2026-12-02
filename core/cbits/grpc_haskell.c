@@ -25,14 +25,6 @@ grpc_event *grpc_completion_queue_next_(grpc_completion_queue *cq,
   return toReturn;
 }
 
-grpc_event *grpc_completion_queue_pluck_(grpc_completion_queue *cq, void *tag,
-                                         gpr_timespec *deadline,
-                                         void *reserved) {
-  grpc_event *toReturn = malloc(sizeof(grpc_event));
-  *toReturn = grpc_completion_queue_pluck(cq, tag, *deadline, reserved);
-  return toReturn;
-}
-
 grpc_call *grpc_channel_create_call_(grpc_channel *channel,
                                      grpc_call *parent_call,
                                      uint32_t propagation_mask,
@@ -83,7 +75,7 @@ void free_slice(grpc_slice *slice){
   grpc_haskell_free("free_slice", slice);
 }
 
-grpc_byte_buffer **create_receiving_byte_buffer(){
+grpc_byte_buffer **create_receiving_byte_buffer(void){
   grpc_byte_buffer **retval = malloc(sizeof(grpc_byte_buffer*));
   *retval = NULL;
   return retval;
@@ -145,7 +137,7 @@ gpr_timespec* millis_to_deadline(int64_t millis){
   return retval;
 }
 
-gpr_timespec* infinite_deadline(){
+gpr_timespec* infinite_deadline(void){
   gpr_timespec *retval = malloc(sizeof(gpr_timespec));
   *retval = gpr_inf_future(GPR_CLOCK_MONOTONIC);
   return retval;
@@ -157,7 +149,7 @@ gpr_timespec* convert_clock_type(gpr_timespec *t, gpr_clock_type to){
   return retval;
 }
 
-grpc_metadata_array** metadata_array_create(){
+grpc_metadata_array** metadata_array_create(void){
   grpc_metadata_array **retval = malloc(sizeof(grpc_metadata_array*));
   *retval = malloc(sizeof(grpc_metadata_array));
   grpc_metadata_array_init(*retval);
@@ -302,7 +294,7 @@ void op_send_status_server(grpc_op *op_array, size_t i,
   op->reserved = NULL;
 }
 
-grpc_status_code* create_status_code_ptr(){
+grpc_status_code* create_status_code_ptr(void){
   grpc_status_code* retval = malloc(sizeof(grpc_status_code));
   #ifdef GRPC_HASKELL_DEBUG
   printf("C wrapper: create_status_code_ptr debug: %p\n", retval);
@@ -318,7 +310,7 @@ void destroy_status_code_ptr(grpc_status_code* p){
   grpc_haskell_free("destroy_status_code_ptr", p);
 }
 
-grpc_call_details* create_call_details(){
+grpc_call_details* create_call_details(void){
   grpc_call_details* retval = malloc(sizeof(grpc_call_details));
   grpc_call_details_init(retval);
   return retval;
@@ -327,6 +319,51 @@ grpc_call_details* create_call_details(){
 void destroy_call_details(grpc_call_details* cd){
   grpc_call_details_destroy(cd);
   grpc_haskell_free("destroy_call_details", cd);
+}
+
+struct grpc_haskell_request_call {
+  grpc_call *call;
+  gpr_timespec deadline;
+  grpc_metadata_array metadata;
+  grpc_byte_buffer *payload;
+  grpc_call_details details;
+};
+
+grpc_haskell_request_call* request_call_create(void){
+  grpc_haskell_request_call *rc = calloc(1, sizeof(grpc_haskell_request_call));
+  if (rc == NULL) {
+    return NULL;
+  }
+  grpc_metadata_array_init(&rc->metadata);
+  grpc_call_details_init(&rc->details);
+  return rc;
+}
+
+void request_call_destroy(grpc_haskell_request_call* rc){
+  grpc_call_details_destroy(&rc->details);
+  grpc_byte_buffer_destroy(rc->payload);
+  grpc_metadata_array_destroy(&rc->metadata);
+  grpc_haskell_free("request_call_destroy", rc);
+}
+
+grpc_call** request_call_get_call(grpc_haskell_request_call* rc){
+  return &rc->call;
+}
+
+gpr_timespec* request_call_get_deadline(grpc_haskell_request_call* rc){
+  return &rc->deadline;
+}
+
+grpc_metadata_array* request_call_get_metadata(grpc_haskell_request_call* rc){
+  return &rc->metadata;
+}
+
+grpc_byte_buffer** request_call_get_payload(grpc_haskell_request_call* rc){
+  return &rc->payload;
+}
+
+grpc_call_details* request_call_get_details(grpc_haskell_request_call* rc){
+  return &rc->details;
 }
 
 void grpc_channel_watch_connectivity_state_(grpc_channel *channel,

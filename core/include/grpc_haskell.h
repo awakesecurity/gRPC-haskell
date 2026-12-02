@@ -20,10 +20,6 @@ grpc_event *grpc_completion_queue_next_(grpc_completion_queue *cq,
                                        gpr_timespec *deadline,
                                        void *reserved);
 
-grpc_event *grpc_completion_queue_pluck_(grpc_completion_queue *cq, void *tag,
-                                        gpr_timespec *deadline,
-                                        void *reserved);
-
 grpc_call *grpc_channel_create_call_(grpc_channel *channel,
                                      grpc_call *parent_call,
                                      uint32_t propagation_mask,
@@ -43,7 +39,7 @@ grpc_slice* grpc_slice_from_copied_buffer_(const char *source, size_t len);
 
 void free_slice(grpc_slice *slice);
 
-grpc_byte_buffer **create_receiving_byte_buffer();
+grpc_byte_buffer **create_receiving_byte_buffer(void);
 
 void destroy_receiving_byte_buffer(grpc_byte_buffer **bb);
 
@@ -65,11 +61,11 @@ gpr_timespec* seconds_to_deadline(int64_t seconds);
 
 gpr_timespec* millis_to_deadline(int64_t millis);
 
-gpr_timespec* infinite_deadline();
+gpr_timespec* infinite_deadline(void);
 
 gpr_timespec* convert_clock_type(gpr_timespec *t, gpr_clock_type to);
 
-grpc_metadata_array** metadata_array_create();
+grpc_metadata_array** metadata_array_create(void);
 
 void metadata_array_destroy(grpc_metadata_array **arr);
 
@@ -115,15 +111,31 @@ void op_send_status_server(grpc_op *op_array, size_t i,
                            size_t metadata_count, grpc_metadata* m,
                            grpc_status_code status, grpc_slice *details);
 
-grpc_status_code* create_status_code_ptr();
+grpc_status_code* create_status_code_ptr(void);
 
 grpc_status_code deref_status_code_ptr(grpc_status_code* p);
 
 void destroy_status_code_ptr(grpc_status_code* p);
 
-grpc_call_details* create_call_details();
+grpc_call_details* create_call_details(void);
 
 void destroy_call_details(grpc_call_details* cd);
+
+typedef struct grpc_haskell_request_call grpc_haskell_request_call;
+
+grpc_haskell_request_call* request_call_create(void);
+
+void request_call_destroy(grpc_haskell_request_call* rc);
+
+grpc_call** request_call_get_call(grpc_haskell_request_call* rc);
+
+gpr_timespec* request_call_get_deadline(grpc_haskell_request_call* rc);
+
+grpc_metadata_array* request_call_get_metadata(grpc_haskell_request_call* rc);
+
+grpc_byte_buffer** request_call_get_payload(grpc_haskell_request_call* rc);
+
+grpc_call_details* request_call_get_details(grpc_haskell_request_call* rc);
 
 void grpc_channel_watch_connectivity_state_(grpc_channel *channel,
                                             grpc_connectivity_state

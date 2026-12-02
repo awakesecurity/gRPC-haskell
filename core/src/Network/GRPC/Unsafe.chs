@@ -61,6 +61,27 @@ deriving instance Show CallDetails
 withCallDetails :: (CallDetails -> IO a) -> IO a
 withCallDetails = bracket createCallDetails destroyCallDetails
 
+-- | The buffers gRPC fills in for a requested server call, allocated and freed
+-- together so that none can leak if another fails to allocate.
+{#pointer *grpc_haskell_request_call as RequestCall newtype #}
+
+{#fun unsafe request_call_create as requestCallCreate_ {} -> `RequestCall'#}
+
+-- | Allocate a 'RequestCall'. Free it with 'requestCallDestroy'.
+requestCallCreate :: IO RequestCall
+requestCallCreate = do
+  rc@(RequestCall p) <- requestCallCreate_
+  when (p == nullPtr) $
+    ioError (userError "requestCallCreate: out of memory")
+  pure rc
+
+{#fun unsafe request_call_destroy as ^ {`RequestCall'} -> `()'#}
+{#fun unsafe request_call_get_call as ^ {`RequestCall'} -> `Ptr Call' id#}
+{#fun unsafe request_call_get_deadline as ^ {`RequestCall'} -> `CTimeSpecPtr'#}
+{#fun unsafe request_call_get_metadata as ^ {`RequestCall'} -> `MetadataArray'#}
+{#fun unsafe request_call_get_payload as ^ {`RequestCall'} -> `Ptr ByteBuffer' id#}
+{#fun unsafe request_call_get_details as ^ {`RequestCall'} -> `CallDetails'#}
+
 -- instance def adapted from
 -- https://mail.haskell.org/pipermail/c2hs/2007-June/000800.html
 instance Storable Call where
@@ -144,6 +165,10 @@ castPeek p = do
 
 {#fun grpc_shutdown_blocking as ^ {} -> `()'#}
 
+-- | Whether gRPC is currently initialized, i.e. 'grpcInit' has been called more
+-- times than 'grpcShutdown'.
+{#fun grpc_is_initialized as ^ {} -> `Bool'#}
+
 {#fun grpc_version_string as ^ {} -> `String' #}
 
 grpcCppVersionMajor :: Int
@@ -157,23 +182,11 @@ grpcCppVersionMinor = {#const GRPC_CPP_VERSION_MINOR #}
 {#fun grpc_completion_queue_create_for_next as ^
   {unReserved `Reserved'} -> `CompletionQueue'#}
 
--- | Create a new 'CompletionQueue' for GRPC_CQ_PLUCK. See the docs for
--- 'grpcCompletionQueueShutdown' for instructions on how to clean up afterwards.
-{#fun grpc_completion_queue_create_for_pluck as ^
-  {unReserved `Reserved'} -> `CompletionQueue'#}
-
 -- | Block until we get the next event off the given 'CompletionQueue',
 -- using the given 'CTimeSpecPtr' as a deadline specifying the max amount of
 -- time to block.
 {#fun grpc_completion_queue_next_ as ^
   {`CompletionQueue', `CTimeSpecPtr',unReserved `Reserved'}
-  -> `Event' castPeek*#}
-
--- | Block until we get the next event with the given 'Tag' off the given
--- 'CompletionQueue'. NOTE: No more than 'maxCompletionQueuePluckers' can call
--- this function concurrently!
-{#fun grpc_completion_queue_pluck_ as ^
-  {`CompletionQueue',unTag `Tag', `CTimeSpecPtr',unReserved `Reserved'}
   -> `Event' castPeek*#}
 
 -- | Stops a completion queue. After all events are drained,
@@ -275,9 +288,8 @@ getPeerPeek cstr = do
 {#fun grpc_server_destroy as ^ {`Server'} -> `()'#}
 
 -- | Request a call.
--- NOTE: You need to call 'grpcCompletionQueueNext' or
--- 'grpcCompletionQueuePluck' on the completion queue with the given
--- 'Tag' before using the 'Call' pointer again.
+-- NOTE: You need to call 'grpcCompletionQueueNext' on the completion queue
+-- with the given 'Tag' before using the 'Call' pointer again.
 {#fun grpc_server_request_call as ^
   {`Server',id `Ptr Call', `CallDetails', `MetadataArray',
    `CompletionQueue', `CompletionQueue',unTag `Tag'}

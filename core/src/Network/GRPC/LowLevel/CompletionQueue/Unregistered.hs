@@ -8,9 +8,6 @@
 
 module Network.GRPC.LowLevel.CompletionQueue.Unregistered where
 
-import Control.Monad.Managed
-import Control.Monad.Trans.Class (MonadTrans (lift))
-import Control.Monad.Trans.Except
 import Foreign.Storable (peek)
 import Network.GRPC.LowLevel.Call
 import qualified Network.GRPC.LowLevel.Call.Unregistered as U
@@ -31,7 +28,7 @@ channelCreateCall ::
   C.CTimeSpecPtr ->
   IO (Either GRPCIOError ClientCall)
 channelCreateCall chan parent mask cq@CompletionQueue{..} meth endpt deadline =
-  withPermission Push cq $ do
+  withPermission cq $ do
     call <-
       C.grpcChannelCreateCall
         chan
@@ -51,41 +48,25 @@ serverRequestCall ::
   -- | call CQ
   CompletionQueue ->
   IO (Either GRPCIOError U.ServerCall)
-serverRequestCall s scq ccq =
-  withPermission Push scq . with allocs $ \(call, meta, cd) ->
-    withPermission Pluck scq $ do
-      md <- peek meta
-      tag <- newTag scq
-      dbug $ "got pluck permission, registering call for tag=" ++ show tag
-      ce <- C.grpcServerRequestCall s call cd md (unsafeCQ ccq) (unsafeCQ scq) tag
-      runExceptT $ case ce of
-        C.CallOk -> do
-          ExceptT $ do
-            let
-              rec = do
-                -- yield every second, for interruptibility
-                r <- pluck' scq tag (Just 1)
-                case r of
-                  Left GRPCIOTimeout -> rec
-                  _ -> return r
-            r <- rec
-            dbug $ "pluck' finished: " ++ show r
-            return r
-          lift $
-            U.ServerCall
-              <$> peek call
-              <*> return ccq
-              <*> C.getAllMetadataArray md
-              <*> (C.timeSpec <$> C.callDetailsGetDeadline cd)
-              <*> (MethodName <$> C.callDetailsGetMethod cd)
-              <*> (Host <$> C.callDetailsGetHost cd)
-        _ -> do
-          lift $ dbug $ "Throwing callError: " ++ show ce
-          throwE $ GRPCIOCallError ce
+serverRequestCall s scq ccq = requestCall scq request build
   where
-    allocs =
-      (,,)
-        <$> mgdPtr
-        <*> managed C.withMetadataArrayPtr
-        <*> managed C.withCallDetails
+    request :: C.RequestCall -> C.Tag -> IO C.CallError
+    request rc tag = do
+      dbug $ "registering call for tag=" ++ show tag
+      call <- C.requestCallGetCall rc
+      cd <- C.requestCallGetDetails rc
+      md <- C.requestCallGetMetadata rc
+      C.grpcServerRequestCall s call cd md (unsafeCQ ccq) (unsafeCQ scq) tag
+
+    build :: C.RequestCall -> IO U.ServerCall
+    build rc = do
+      cd <- C.requestCallGetDetails rc
+      U.ServerCall
+        <$> (peek =<< C.requestCallGetCall rc)
+        <*> pure ccq
+        <*> (C.getAllMetadataArray =<< C.requestCallGetMetadata rc)
+        <*> (C.timeSpec <$> C.callDetailsGetDeadline cd)
+        <*> (MethodName <$> C.callDetailsGetMethod cd)
+        <*> (Host <$> C.callDetailsGetHost cd)
+
     dbug = grpcDebug . ("serverRequestCall(U): " ++)

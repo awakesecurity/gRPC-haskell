@@ -11,8 +11,24 @@
 
 module LowLevelTests where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (
+  MVar,
+  newEmptyMVar,
+  putMVar,
+  readMVar,
+  takeMVar,
+  threadDelay,
+  tryPutMVar,
+ )
 import Control.Concurrent.Async
+import Control.Exception (
+  AsyncException,
+  MaskingState (..),
+  catch,
+  finally,
+  getMaskingState,
+  uninterruptibleMask_,
+ )
 import Control.Monad
 import Control.Monad.Managed
 import Data.ByteString (
@@ -20,17 +36,34 @@ import Data.ByteString (
   isPrefixOf,
   isSuffixOf,
  )
+import Data.Either (isLeft)
 import Data.List (find)
 import qualified Data.Map.Strict as M
 import qualified Data.Set as S
+import GHC.Conc (readTVarIO)
 import GHC.Exts (fromList, toList)
 import Network.GRPC.LowLevel
 import qualified Network.GRPC.LowLevel.Call.Unregistered as U
 import qualified Network.GRPC.LowLevel.Client.Unregistered as U
-import Network.GRPC.LowLevel.GRPC (threadDelaySecs)
+import Network.GRPC.LowLevel.CompletionQueue (
+  createCompletionQueue,
+  runCompletion,
+  shutdownCompletionQueue,
+  startCompletion,
+ )
+import Network.GRPC.LowLevel.GRPC (startGRPC, stopGRPC, threadDelaySecs)
+import Network.GRPC.LowLevel.Server (
+  Server (outstandingForks, serverShuttingDown),
+  forkServer,
+ )
 import qualified Network.GRPC.LowLevel.Server.Unregistered as U
-import Network.GRPC.Unsafe (grpcCppVersionMajor, grpcCppVersionMinor)
+import Network.GRPC.Unsafe (
+  grpcCppVersionMajor,
+  grpcCppVersionMinor,
+  grpcIsInitialized,
+ )
 import qualified Pipes as P
+import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.HUnit as HU (
   Assertion,
@@ -71,6 +104,15 @@ lowLevelTests =
     , testServerStreamingUnregistered
     , testBiDiStreaming
     , testBiDiStreamingUnregistered
+    , testIdleStreams
+    , testStopServerWithPendingRequests
+    , testDispatcherHoldsGRPC
+    , testServerRequestInterruptible
+    , testRecvInterruptible
+    , testStartCompletionMasked
+    , testRunCompletionMasked
+    , testStopServerInterrupted
+    , testForkServerDuringStop
     ]
 
 testGRPCBracket :: TestTree
@@ -642,12 +684,6 @@ testClientCall =
     r <- U.withClientCall c "/foo" 10 $ const $ return $ Right ()
     r @?= Right ()
 
-testServerCall :: TestTree
-testServerCall =
-  serverOnlyTest "create/destroy call" ([], [], [], []) $ \s -> do
-    r <- U.withServerCall s $ const $ return $ Right ()
-    r @?= Left GRPCIOTimeout
-
 testPayloadUnregistered :: TestTree
 testPayloadUnregistered =
   csTest "unregistered normal request/response" client server ([], [], [], [])
@@ -884,6 +920,328 @@ testClientMaxReceiveMessageLengthChannelArg = do
         clientFail ("Expected failure response, but got: " ++ show rsp)
 
 --------------------------------------------------------------------------------
+-- Completion queue tests
+
+-- | Idle streams must not stall other calls: any number of operations can be
+-- blocked on a completion queue at once.
+--
+-- @nIdle@ bidirectional streams are opened and left idle, with both ends of
+-- each blocked in 'recv'. An unrelated unary call must still be answered.
+testIdleStreams :: TestTree
+testIdleStreams =
+  testCase ("Client/Server - unary call succeeds with " ++ show nIdle ++ " idle streams") $ do
+    -- One put per stream whose server end is about to block in recv.
+    parked <- newEmptyMVar
+    -- Filled to let the idle streams finish.
+    release <- newEmptyMVar
+    runClientServer
+      (stdTestClient (client parked release))
+      (TestServer defServerConf (server parked))
+  where
+    nIdle = 24 :: Int
+
+    server parked s =
+      replicateM_ (nIdle + 1) $ U.withServerCallAsync s $ \call ->
+        if U.callMethod call == "/idle"
+          then void $ U.serverRW s call mempty $ \_sc recv _send -> do
+            putMVar parked ()
+            -- Blocks until the client half-closes.
+            void recv
+            pure (mempty, StatusOk, "")
+          else void $ U.serverHandleNormalCall' s call mempty $ \_ _ ->
+            pure ("pong", mempty, StatusOk, "")
+
+    client parked release c = do
+      rmIdle <- clientRegisterMethodBiDiStreaming c "/idle"
+      rmPing <- clientRegisterMethodNormal c "/ping"
+      streams <- replicateM nIdle $ async $
+        clientRW c rmIdle 30 mempty $ \_cc _getMD recv _send writesDone ->
+          -- Blocks until the server finishes the call.
+          withAsync recv $ \blocked -> do
+            readMVar release
+            void writesDone
+            void (wait blocked)
+      replicateM_ nIdle (takeMVar parked)
+      -- Let the streams enter recv.
+      threadDelay 200000
+      -- Always unblock the streams, so a stalled ping still shuts down cleanly.
+      r <-
+        clientRequest c rmPing 5 "ping" mempty
+          `finally` putMVar release ()
+      mapM_ wait streams
+      fmap rspBody r @?= Right "pong"
+
+testStopServerWithPendingRequests :: TestTree
+testStopServerWithPendingRequests =
+  testCase ("Server - stops with " ++ show nPending ++ " pending requests") $ do
+    r <-
+      timeout (20 * 10 ^ (6 :: Int)) $
+        withGRPC $ \g -> do
+          pending <- withServer g defServerConf $ \s -> do
+            -- No client ever connects, so every request stays pending.
+            requests <-
+              replicateM nPending $
+                async (U.withServerCall s (\_ -> pure (Right ())))
+            -- Let the requests reach gRPC before the server is stopped.
+            threadDelay 500000
+            pure requests
+          -- The requests fail once the server shuts down.
+          mapM wait pending
+    fmap (all isLeft) r @?= Just True
+  where
+    nPending = 100 :: Int
+
+-- | Each queue's dispatcher holds its own gRPC reference until it has destroyed
+-- the queue, so gRPC cannot be torn down while the dispatcher can still call
+-- into it (e.g. after 'shutdownCompletionQueue' times out and the user calls
+-- 'stopGRPC' anyway).
+--
+-- Relies on the suite running sequentially, so that no other test holds a gRPC
+-- reference at the same time.
+testDispatcherHoldsGRPC :: TestTree
+testDispatcherHoldsGRPC =
+  testCase "CompletionQueue - dispatcher keeps gRPC initialized until the queue is destroyed" $ do
+    before <- grpcIsInitialized
+    assertBool "gRPC was already initialized before the test" (not before)
+    g <- startGRPC
+    cq <- createCompletionQueue g
+    stopGRPC g
+    afterStop <- grpcIsInitialized
+    shutdownRes <- shutdownCompletionQueue cq
+    afterShutdown <- grpcIsInitialized
+    assertBool "gRPC was shut down while the dispatcher was still running" afterStop
+    shutdownRes @?= Right ()
+    assertBool "dispatcher did not release its gRPC reference" (not afterShutdown)
+
+testServerRequestInterruptible :: TestTree
+testServerRequestInterruptible =
+  testCase "Client/Server - interrupted request cancels the next call" $ do
+    abandoned <- newEmptyMVar
+    runClientServer
+      (stdTestClient (client abandoned))
+      (TestServer defServerConf (server abandoned))
+  where
+    server abandoned s = do
+      r <- timeout 1000000 (U.withServerCall s (\_ -> pure (Right ())))
+      r @?= Nothing
+      putMVar abandoned ()
+      void $ U.serverHandleNormalCall s mempty $ \_ _ ->
+        pure ("pong", mempty, StatusOk, "")
+
+    client abandoned c = do
+      takeMVar abandoned
+      first <- U.clientRequest c "/ping" 5 "" mempty
+      second <- U.clientRequest c "/ping" 5 "" mempty
+      case first of
+        Left (GRPCIOBadStatusCode StatusCancelled _) -> pure ()
+        _ -> assertFailure ("expected the first call to be cancelled, got: " ++ show first)
+      fmap rspBody second @?= Right "pong"
+
+-- | A thread blocked in 'recv' can be cancelled, and the batch it abandons
+-- still completes.
+--
+-- If the batch never completed, the client queue's dispatcher would not exit
+-- and would keep its gRPC reference, so gRPC would still be initialized at the
+-- end. Relies on the suite running sequentially.
+testRecvInterruptible :: TestTree
+testRecvInterruptible =
+  testCase "Client/Server - thread blocked in recv can be cancelled" $ do
+    parked <- newEmptyMVar
+    release <- newEmptyMVar
+    runClientServer
+      (stdTestClient (client parked release))
+      (TestServer defServerConf (server release))
+    initialized <- grpcIsInitialized
+    assertBool "the abandoned batch kept gRPC initialized" (not initialized)
+  where
+    server release s = do
+      U.withServerCallAsync s $ \call ->
+        void $ U.serverRW s call mempty $ \_sc _recv _send -> do
+          readMVar release
+          pure (mempty, StatusOk, "")
+      readMVar release
+
+    client parked release c = do
+      rm <- clientRegisterMethodBiDiStreaming c "/idle"
+      stream <- async $
+        clientRW c rm 30 mempty $ \_cc _getMD recv _send _writesDone -> do
+          putMVar parked ()
+          void recv
+      takeMVar parked
+      -- Let the stream enter recv.
+      threadDelay 200000
+      r <-
+        timeout 5000000 (cancel stream)
+          `finally` putMVar release ()
+      r @?= Just ()
+
+testStartCompletionMasked :: TestTree
+testStartCompletionMasked =
+  testCase "CompletionQueue - operations start with asynchronous exceptions masked" $
+    withGRPC $ \g -> withCompletionQueue g $ \cq -> do
+      st <- newEmptyMVar
+      void $ startCompletion cq $ \_ ->
+        Left GRPCIOTimeout <$ (getMaskingState >>= putMVar st)
+      takeMVar st >>= (@?= MaskedInterruptible)
+
+testRunCompletionMasked :: TestTree
+testRunCompletionMasked =
+  testCase "CompletionQueue - buffers are acquired and freed with asynchronous exceptions masked" $
+    withGRPC $ \g -> withCompletionQueue g $ \cq -> do
+      acquired <- newEmptyMVar
+      released <- newEmptyMVar
+      res <-
+        runCompletion
+          cq
+          (getMaskingState >>= putMVar acquired)
+          (\() -> getMaskingState >>= putMVar released)
+          (\() _ -> pure ())
+          (\() _ -> pure (Left GRPCIOTimeout))
+          pure
+      res @?= Left GRPCIOTimeout
+      takeMVar acquired >>= (@?= MaskedInterruptible)
+      takeMVar released >>= (@?= MaskedInterruptible)
+
+-- | Cancel a thread blocked in 'stopServer', and check that the server is
+-- still torn down.
+--
+-- A server or queue left behind keeps a dispatcher alive holding a gRPC
+-- reference, so gRPC would still be initialized at the end. Relies on the
+-- suite running sequentially.
+interruptedStopServer ::
+  -- | Run with the server; 'stopServer' must block once this returns.
+  (Server -> IO ()) ->
+  -- | Check that 'stopServer' is blocked where the test intends.
+  (Server -> Assertion) ->
+  -- | Unblock 'stopServer'. Must be safe to run more than once.
+  IO () ->
+  Assertion
+interruptedStopServer body blockedAt release = do
+  started <- newEmptyMVar
+  server <- async $ withGRPC $ \g -> withServer g defServerConf $ \s -> do
+    body s
+    putMVar started s
+  cancelled <- interrupt server started `finally` release
+  cancelled @?= Just ()
+  stopped <- timeout 10000000 (waitUntil (not <$> grpcIsInitialized))
+  assertBool "the interrupted stopServer left gRPC initialized" (stopped == Just ())
+  where
+    interrupt :: Async () -> MVar Server -> IO (Maybe ())
+    interrupt server started = do
+      s <-
+        race (waitCatch server) (takeMVar started)
+          >>= either (assertFailure . ("server exited early: " ++) . show) pure
+      -- Let stopServer reach the point it blocks at.
+      threadDelay 200000
+      blockedAt s
+      withAsync (cancel server) $ \cancelling -> do
+        -- Let the exception reach stopServer.
+        threadDelay 200000
+        release
+        timeout 10000000 (wait cancelling)
+
+    waitUntil :: IO Bool -> IO ()
+    waitUntil p = p >>= \done -> unless done (threadDelay 50000 >> waitUntil p)
+
+testStopServerInterrupted :: TestTree
+testStopServerInterrupted =
+  testGroup
+    "Server - interrupted stopServer still tears down"
+    [ testCase "while waiting for an in-flight call" inFlightCall
+    , testCase "while killing a masked handler" maskedHandler
+    , testCase "while waiting for a killed handler to exit" lingeringHandler
+    ]
+  where
+    inFlightCall :: Assertion
+    inFlightCall = do
+      gate <- newEmptyMVar
+      arrived <- newEmptyMVar
+      withAsync client $ \_ ->
+        interruptedStopServer (serveOne gate arrived) inShutdownNotify (open gate)
+
+    maskedHandler :: Assertion
+    maskedHandler = do
+      gate <- newEmptyMVar
+      interruptedStopServer (parkFork (masked gate)) inCleanupForks (open gate)
+
+    lingeringHandler :: Assertion
+    lingeringHandler = do
+      gate <- newEmptyMVar
+      interruptedStopServer (parkFork (lingering gate)) inCleanupForks (open gate)
+
+    client :: IO ()
+    client = threadDelay 100000 >> runTestClient (stdTestClient ping)
+
+    ping :: Client -> IO ()
+    ping c = void (U.clientRequest c "/ping" 20 "" mempty)
+
+    -- Answers one call once the gate opens, and returns when it has arrived.
+    serveOne :: MVar () -> MVar () -> Server -> IO ()
+    serveOne gate arrived s = do
+      void $ async $ U.serverHandleNormalCall s mempty $ \_ _ -> do
+        putMVar arrived ()
+        readMVar gate
+        pure ("pong", mempty, StatusOk, "")
+      takeMVar arrived
+
+    -- Cannot receive the kill until the gate opens, so 'killThread' blocks.
+    masked :: MVar () -> MVar () -> IO ()
+    masked gate parked =
+      uninterruptibleMask_ (putMVar parked () >> readMVar gate)
+
+    -- Receives the kill but exits only once the gate opens.
+    lingering :: MVar () -> MVar () -> IO ()
+    lingering gate parked =
+      (putMVar parked () >> threadDelaySecs 60)
+        `catch` \(_ :: AsyncException) -> readMVar gate
+
+    -- Forks the handler from the server, and returns once it is running.
+    parkFork :: (MVar () -> IO ()) -> Server -> IO ()
+    parkFork handler s = do
+      parked <- newEmptyMVar
+      void (forkServer s (handler parked))
+      takeMVar parked
+
+    inShutdownNotify :: Server -> Assertion
+    inShutdownNotify s = readTVarIO (serverShuttingDown s) >>= (@?= False)
+
+    inCleanupForks :: Server -> Assertion
+    inCleanupForks s = do
+      readTVarIO (serverShuttingDown s) >>= (@?= True)
+      (S.size <$> readTVarIO (outstandingForks s)) >>= (@?= 1)
+
+    open :: MVar () -> IO ()
+    open gate = void (tryPutMVar gate ())
+
+-- | A handler forked while the server is stopping is either killed or never
+-- run, so 'stopServer' does not wait on it.
+--
+-- Several threads fork handlers that block until the gate opens, while the
+-- server is stopped. The gate stays shut until the end, so a handler that
+-- escapes the kill hangs 'stopServer'.
+testForkServerDuringStop :: TestTree
+testForkServerDuringStop =
+  testCase "Server - stops while handlers are being forked" $ do
+    gate <- newEmptyMVar
+    stopped <-
+      timeout 20000000 (replicateM_ 20 (attempt gate))
+        `finally` putMVar gate ()
+    stopped @?= Just ()
+  where
+    attempt :: MVar () -> IO ()
+    attempt gate = withGRPC $ \g -> do
+      forkers <- withServer g defServerConf $ \s -> do
+        forkers <- replicateM 4 (async (forkLoop s gate))
+        threadDelay 5000
+        pure forkers
+      mapM_ wait forkers
+
+    forkLoop :: Server -> MVar () -> IO ()
+    forkLoop s gate = do
+      forked <- forkServer s (readMVar gate)
+      when forked (forkLoop s gate)
+
+--------------------------------------------------------------------------------
 -- Utilities and helpers
 
 is :: (Eq a, Show a, MonadIO m) => m a -> a -> m ()
@@ -936,8 +1294,10 @@ csTest nm c s ms =
 
 csTest' :: TestName -> TestClient -> TestServer -> TestTree
 csTest' nm tc ts =
-  testCase ("Client/Server - " ++ nm) $
-    void (s `concurrently` c)
+  testCase ("Client/Server - " ++ nm) (runClientServer tc ts)
+
+runClientServer :: TestClient -> TestServer -> IO ()
+runClientServer tc ts = void (s `concurrently` c)
   where
     -- We use a small delay to give the server a head start
     c = threadDelay 100000 >> runTestClient tc
