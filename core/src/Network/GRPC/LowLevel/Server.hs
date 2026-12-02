@@ -24,6 +24,7 @@ import Control.Concurrent (
 import Control.Concurrent.STM (
   atomically,
   check,
+  retry,
  )
 import Control.Concurrent.STM.TVar (
   TVar,
@@ -33,7 +34,8 @@ import Control.Concurrent.STM.TVar (
   readTVarIO,
   writeTVar,
  )
-import Control.Exception (bracket, bracketOnError, throwIO)
+import Control.Concurrent.Async (async, wait)
+import Control.Exception (bracket, bracketOnError, mask, onException)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Trans.Except
@@ -102,16 +104,18 @@ forkServer Server{..} f = do
       -- ids in the set when handlers cleanup ahead of the insertion, and a
       -- subsequent deadlock in stopServer. We can use a dead-list instead if we
       -- need something more performant.
-      ready <- newTVarIO False
-      tid <- forkFinally (atomically (check =<< readTVar ready) >> f) cleanup
+      ready <- newTVarIO Nothing
+      tid <- forkFinally (atomically (maybe retry pure =<< readTVar ready) >>= (`when` f)) cleanup
 
-      atomically $ do
-        modifyTVar' outstandingForks (S.insert tid)
-        modifyTVar' ready (const True)
+      registered <- atomically $ do
+        stopping <- readTVar serverShuttingDown
+        unless stopping (modifyTVar' outstandingForks (S.insert tid))
+        writeTVar ready (Just (not stopping))
+        pure (not stopping)
 
       debug
 
-      return True
+      return registered
   where
     cleanup _ = do
       tid <- myThreadId
@@ -240,12 +244,38 @@ startServer grpc conf@ServerConfig{..} =
       bracketOnError (C.grpcServerCreate args C.reserved) C.grpcServerDestroy
 
 stopServer :: Server -> IO ()
-stopServer Server{unsafeServer = s, ..} = do
-  grpcDebug "stopServer: calling shutdownNotify."
-  bracket (serverShutdownAndNotify s serverCQ) (mapM_ forceShutdown) $ \case
-    Left e -> throwIO e
-    Right c -> void (awaitCompletion c 30)
+stopServer Server{unsafeServer = s, ..} =
+  mask $ \restore -> do
+    shutdown <- startShutdown
+    restore (void (awaitCompletion shutdown 30))
+      `onException` async (teardown shutdown)
+    restore . wait =<< async (teardown shutdown)
   where
+    teardown :: Completion -> IO ()
+    teardown shutdown = do
+      grpcDebug "stopServer: cancelling all calls."
+      C.grpcServerCancelAllCalls s
+      cleanupForks
+      awaitShutdown shutdown
+      grpcDebug "stopServer: call grpc_server_destroy."
+      C.grpcServerDestroy s
+      grpcDebug "stopServer: shutting down CQ."
+      shutdownCQ serverCQ
+      shutdownCQ serverCallCQ
+
+    startShutdown :: IO Completion
+    startShutdown =
+      serverShutdownAndNotify s serverCQ >>= \case
+        Left GRPCIOShutdown -> error "Called stopServer twice!"
+        Left _ -> error "Failed to stop server."
+        Right c -> pure c
+
+    awaitShutdown :: Completion -> IO ()
+    awaitShutdown c =
+      awaitCompletion c 30 >>= \case
+        Left _ -> error "Failed to stop server."
+        Right () -> pure ()
+
     shutdownCQ :: CompletionQueue -> IO ()
     shutdownCQ scq = do
       shutdownResult <- shutdownCompletionQueue scq
@@ -254,20 +284,6 @@ stopServer Server{unsafeServer = s, ..} = do
           putStrLn "Warning: completion queue didn't shut down."
           putStrLn "Trying to stop server anyway."
         Right _ -> return ()
-
-    forceShutdown :: Completion -> IO ()
-    forceShutdown c = do
-      grpcDebug "stopServer: cancelling all calls."
-      C.grpcServerCancelAllCalls s
-      cleanupForks
-      awaitCompletion c 30 >>= \case
-        Left _ -> error "Failed to stop server."
-        Right _ -> do
-          grpcDebug "stopServer: call grpc_server_destroy."
-          C.grpcServerDestroy s
-          grpcDebug "stopServer: shutting down CQ."
-          shutdownCQ serverCQ
-          shutdownCQ serverCallCQ
 
     cleanupForks :: IO ()
     cleanupForks = do
