@@ -3,12 +3,10 @@
 
 module Network.GRPC.Unsafe where
 
-import Control.Exception (bracket)
 import Control.Monad
 
 import Data.ByteString (ByteString, useAsCString)
 
-import Foreign.C.String (CString, peekCString)
 import Foreign.Marshal.Alloc (free)
 import Foreign.Ptr
 import Foreign.Storable
@@ -55,12 +53,6 @@ deriving instance Show Call
 
 deriving instance Show CallDetails
 
-{#fun unsafe create_call_details as ^ {} -> `CallDetails'#}
-{#fun unsafe destroy_call_details as ^ {`CallDetails'} -> `()'#}
-
-withCallDetails :: (CallDetails -> IO a) -> IO a
-withCallDetails = bracket createCallDetails destroyCallDetails
-
 -- | The buffers gRPC fills in for a requested server call, allocated and freed
 -- together so that none can leak if another fails to allocate.
 {#pointer *grpc_haskell_request_call as RequestCall newtype #}
@@ -95,12 +87,6 @@ instance Storable Call where
 -- | A 'Tag' is an identifier that is used with a 'CompletionQueue' to signal
 -- that the corresponding operation has completed.
 newtype Tag = Tag {unTag :: Ptr ()} deriving (Show, Eq)
-
-tag :: Int -> Tag
-tag = Tag . plusPtr nullPtr
-
-noTag :: Tag
-noTag = Tag nullPtr
 
 instance Storable Tag where
   sizeOf (Tag p) = sizeOf p
@@ -169,8 +155,6 @@ castPeek p = do
 -- times than 'grpcShutdown'.
 {#fun grpc_is_initialized as ^ {} -> `Bool'#}
 
-{#fun grpc_version_string as ^ {} -> `String' #}
-
 grpcCppVersionMajor :: Int
 grpcCppVersionMajor = {#const GRPC_CPP_VERSION_MAJOR #}
 
@@ -222,14 +206,6 @@ grpcCppVersionMinor = {#const GRPC_CPP_VERSION_MINOR #}
 {#fun grpc_channel_check_connectivity_state as ^
   {`Channel', `Bool'} -> `ConnectivityState'#}
 
--- | When the current connectivity state changes from the given
--- 'ConnectivityState', enqueues a success=1 tag on the given 'CompletionQueue'.
--- If the deadline is reached, enqueues a tag with success=0.
-{#fun grpc_channel_watch_connectivity_state_ as ^
-  {`Channel', `ConnectivityState', `CTimeSpecPtr', `CompletionQueue',
-    unTag `Tag'}
-  -> `()'#}
-
 {#fun grpc_channel_destroy as ^ {`Channel'} -> `()'#}
 
 -- | Starts executing a batch of ops in the given 'OpArray'. Does not block.
@@ -244,20 +220,7 @@ grpcCppVersionMinor = {#const GRPC_CPP_VERSION_MINOR #}
 {#fun grpc_call_cancel_with_status as ^
   {`Call', `StatusCode', `String',unReserved `Reserved'} -> `()'#}
 
-{#fun grpc_call_ref as ^ {`Call'} -> `()'#}
-
 {#fun grpc_call_unref as ^ {`Call'} -> `()'#}
-
--- | Gets the peer of the current call as a string.
-{#fun grpc_call_get_peer as ^ {`Call'} -> `String' getPeerPeek* #}
-
-{#fun gpr_free as ^ {`Ptr ()'} -> `()'#}
-
-getPeerPeek :: CString -> IO String
-getPeerPeek cstr = do
-  haskellStr <- peekCString cstr
-  gprFree (castPtr cstr)
-  return haskellStr
 
 -- Server stuff
 

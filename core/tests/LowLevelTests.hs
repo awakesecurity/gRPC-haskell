@@ -62,7 +62,6 @@ import Network.GRPC.Unsafe (
   grpcCppVersionMinor,
   grpcIsInitialized,
  )
-import qualified Pipes as P
 import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.HUnit as HU (
@@ -1263,11 +1262,6 @@ dummyHandler ::
   IO (ByteString, MetadataMap, StatusCode, StatusDetails)
 dummyHandler _ = return dummyResp
 
-dummyResult' ::
-  StatusDetails ->
-  IO (ByteString, MetadataMap, StatusCode, StatusDetails)
-dummyResult' = return . (mempty,mempty,StatusOk,)
-
 nop :: (Monad m) => a -> m ()
 nop = const (return ())
 
@@ -1314,11 +1308,6 @@ checkMD desc expected actual =
 
 checkReqRslt :: (Show a) => (b -> Assertion) -> Either a b -> Assertion
 checkReqRslt = either clientFail
-
--- | The consumer which asserts that the next value it consumes is equal to the
--- given value; string parameter used as in 'assertEqual'.
-assertConsumeEq :: (Eq a, Show a) => String -> a -> P.Consumer a IO ()
-assertConsumeEq s v = P.lift . assertEqual s v =<< P.await
 
 clientFail :: (Show a) => a -> Assertion
 clientFail = assertFailure . ("Client error: " ++) . show

@@ -123,12 +123,6 @@ freeOpContext (OpRecvCloseOnServerContext pcancelled) =
   grpcDebug ("freeOpContext: freeing pcancelled: " ++ show pcancelled)
     >> free pcancelled
 
--- | Allocates an `OpArray` and a list of `OpContext`s from the given list of
--- `Op`s.
-withOpArrayAndCtxts :: [Op] -> ((C.OpArray, [OpContext]) -> IO a) -> IO a
-withOpArrayAndCtxts ops =
-  bracket (createOpArrayAndCtxts ops) destroyOpArrayAndCtxts
-
 createOpArrayAndCtxts :: [Op] -> IO (C.OpArray, [OpContext])
 createOpArrayAndCtxts ops = do
   ctxts <- mapM createOpContext ops

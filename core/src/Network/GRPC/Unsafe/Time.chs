@@ -31,8 +31,6 @@ instance Storable CTimeSpec where
 
 {#fun unsafe timespec_destroy as ^ {`CTimeSpecPtr'} -> `()'#}
 
-{#fun gpr_inf_future_ as ^ {`ClockType'} -> `CTimeSpecPtr'#}
-
 -- | Get the current time for the given 'ClockType'. Warning: 'GprTimespan' will
 -- cause a crash. Probably only need to use GprClockMonotonic, which returns 0.
 {#fun gpr_now_ as ^ {`ClockType'} -> `CTimeSpecPtr'#}
@@ -46,21 +44,9 @@ instance Storable CTimeSpec where
 withDeadlineSeconds :: Int -> (CTimeSpecPtr -> IO a) -> IO a
 withDeadlineSeconds i = bracket (secondsToDeadline i) timespecDestroy
 
--- | Returns a GprClockMonotonic representing a deadline n milliseconds
--- in the future.
-{#fun millis_to_deadline as ^ {`Int'} -> `CTimeSpecPtr'#}
-
 -- | Returns a GprClockMonotonic representing an infinitely distant deadline.
 -- wraps gpr_inf_future in the gRPC library.
 {#fun unsafe infinite_deadline as ^ {} -> `CTimeSpecPtr'#}
 
 withInfiniteDeadline :: (CTimeSpecPtr -> IO a) -> IO a
 withInfiniteDeadline = bracket infiniteDeadline timespecDestroy
-
-{#fun convert_clock_type as ^ {`CTimeSpecPtr', `ClockType'} -> `CTimeSpecPtr'#}
-
-withConvertedClockType :: CTimeSpecPtr -> ClockType
-                          -> (CTimeSpecPtr -> IO a)
-                          -> IO a
-withConvertedClockType cptr ctype = bracket (convertClockType cptr ctype)
-                                            timespecDestroy

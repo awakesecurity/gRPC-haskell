@@ -124,12 +124,6 @@ methodName (RegisteredMethodClientStreaming x _ _) = x
 methodName (RegisteredMethodServerStreaming x _ _) = x
 methodName (RegisteredMethodBiDiStreaming x _ _) = x
 
-methodEndpoint :: RegisteredMethod mt -> Endpoint
-methodEndpoint (RegisteredMethodNormal _ x _) = x
-methodEndpoint (RegisteredMethodClientStreaming _ x _) = x
-methodEndpoint (RegisteredMethodServerStreaming _ x _) = x
-methodEndpoint (RegisteredMethodBiDiStreaming _ x _) = x
-
 methodHandle :: RegisteredMethod mt -> C.CallHandle
 methodHandle (RegisteredMethodNormal _ _ x) = x
 methodHandle (RegisteredMethodClientStreaming _ _ x) = x

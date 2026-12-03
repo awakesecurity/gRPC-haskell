@@ -34,15 +34,7 @@ deriving instance Show MetadataArray
 {#fun unsafe metadata_array_get_metadata as ^
   {`MetadataArray'} -> `MetadataKeyValPtr'#}
 
--- | Overwrites the metadata in the given 'MetadataArray'. The given
--- 'MetadataKeyValPtr' *must* have been created with 'createMetadata' in this
--- module.
-{#fun unsafe metadata_array_set_metadata as ^
-  {`MetadataArray', `MetadataKeyValPtr'} -> `()'#}
-
 {#fun unsafe metadata_array_get_count as ^ {`MetadataArray'} -> `Int'#}
-
-{#fun unsafe metadata_array_get_capacity as ^ {`MetadataArray'} -> `Int'#}
 
 instance Storable MetadataArray where
   sizeOf (MetadataArray r) = sizeOf r

@@ -100,13 +100,6 @@ authMetadataContextMarshal p =
 
 -- * Auth Contexts
 
--- | If used, the 'AuthContext' must be released with 'AuthContextRelease'.
-{#fun unsafe call_auth_context as ^
-  {`Call'} -> `AuthContext'#}
-
-{#fun unsafe auth_context_release as ^
-  {`AuthContext'} -> `()'#}
-
 {#fun unsafe auth_context_add_cstring_property as addAuthProperty'
   {`AuthContext',
    useAsCString* `ByteString',
@@ -199,18 +192,6 @@ withChannelCredentials x y z = bracket (sslChannelCredentialsCreate x y z)
 
 withInsecureChannelCredentials :: (ChannelCredentials -> IO a) -> IO a
 withInsecureChannelCredentials = bracket insecureCredentialsCreate channelCredentialsRelease
-
--- * Call Credentials
-
-{#fun call_set_credentials as ^
-  {`Call', `CallCredentials'} -> `CallError'#}
-
-{#fun unsafe call_credentials_release as ^
-  {`CallCredentials'} -> `()'#}
-
-{#fun unsafe composite_call_credentials_create as ^
-  {`CallCredentials', `CallCredentials', unReserved `Reserved'}
-  -> `CallCredentials'#}
 
 -- * Server Credentials
 
