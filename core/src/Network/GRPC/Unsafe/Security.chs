@@ -111,26 +111,6 @@ addAuthProperty :: AuthContext -> AuthProperty -> IO ()
 addAuthProperty ctx prop =
   addAuthProperty' ctx (authPropName prop) (authPropValue prop)
 
-{-
-TODO: The functions for getting and setting peer identities cause
-unpredictable crashes when used in conjunction with other, more general
-auth property getter/setter functions. If we end needing these, we should
-investigate further.
-
-coercePack :: Ptr a -> IO ByteString
-coercePack = packCString . coerce
-
-{#fun unsafe grpc_auth_context_peer_identity_property_name
-  as getPeerIdentityPropertyName
-  {`AuthContext'} -> `ByteString' coercePack* #}
-
-{#fun unsafe auth_context_set_peer_identity_property_name
-  as setPeerIdentity
-  {`AuthContext', useAsCString* `ByteString'} -> `()'#}
-
-{#fun unsafe auth_context_peer_identity as getPeerIdentity
-  {`AuthContext'} -> `ByteString' coercePack* #}
--}
 -- * Property Iteration
 
 {#fun unsafe auth_context_property_iterator_ as ^
