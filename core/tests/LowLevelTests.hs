@@ -1,9 +1,6 @@
-{-# LANGUAGE DataKinds #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedLists #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE RecordWildCards #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TupleSections #-}
@@ -62,7 +59,6 @@ import Network.GRPC.Unsafe (
   grpcCppVersionMinor,
   grpcIsInitialized,
  )
-import qualified Pipes as P
 import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.HUnit as HU (
@@ -369,115 +365,6 @@ testAuthMetadataTransfer =
         body @?= "hi"
         return ("reply test", mempty, StatusOk, "")
       r @?= Right ()
-
--- TODO: auth metadata doesn't propagate from parent calls to child calls.
--- Once we implement our own system for doing so, update this test and add it
--- to the tests list.
-testAuthMetadataPropagate :: TestTree
-testAuthMetadataPropagate = testCase "auth metadata inherited by children" $ do
-  c <- async client
-  s1 <- async server
-  s2 <- async server2
-  wait c
-  wait s1
-  wait s2
-  return ()
-  where
-    clientPlugin _ =
-      return $ ClientMetadataCreateResult [("foo", "bar")] StatusOk ""
-    clientConf =
-      stdClientConf
-        { clientSSLConfig =
-            Just
-              ( ClientSSLConfig
-                  (Just "tests/ssl/localhost.crt")
-                  Nothing
-                  (Just clientPlugin)
-              )
-        }
-    client = do
-      threadDelaySecs 3
-      withGRPC $ \g -> withClient g clientConf $ \c -> do
-        rm <- clientRegisterMethodNormal c "/foo"
-        clientRequest c rm 10 "hi" mempty >>= do
-          checkReqRslt $ \NormalRequestResult{..} -> do
-            rspCode @?= StatusOk
-            rspBody @?= "reply test"
-
-    server1ServerPlugin _ctx md = do
-      checkMD "server1 sees client's auth metadata." [("foo", "bar")] md
-      -- TODO: add response meta to check, and consume meta to see what happens.
-      return $ AuthProcessorResult mempty mempty StatusOk ""
-
-    server1ServerConf =
-      defServerConf
-        { sslConfig =
-            Just
-              ( ServerSSLConfig
-                  Nothing
-                  "tests/ssl/localhost.key"
-                  "tests/ssl/localhost.crt"
-                  SslDontRequestClientCertificate
-                  (Just server1ServerPlugin)
-              )
-        , methodsToRegisterNormal = ["/foo"]
-        }
-
-    server1ClientPlugin _ =
-      return $ ClientMetadataCreateResult [("foo1", "bar1")] StatusOk ""
-
-    server1ClientConf =
-      stdClientConf
-        { clientSSLConfig =
-            Just
-              ( ClientSSLConfig
-                  (Just "tests/ssl/localhost.crt")
-                  Nothing
-                  (Just server1ClientPlugin)
-              )
-        , clientServerEndpoint = "localhost:50052"
-        }
-
-    server = do
-      threadDelaySecs 2
-      withGRPC $ \g -> withServer g server1ServerConf $ \s ->
-        withClient g server1ClientConf $ \c -> do
-          let rm = head (normalMethods s)
-          serverHandleNormalCall s rm mempty $ \call -> do
-            rmc <- clientRegisterMethodNormal c "/foo"
-            res <- clientRequestParent c (Just call) rmc 10 "hi" mempty
-            case res of
-              Left _ ->
-                error "got bad result from server2"
-              Right (NormalRequestResult{..}) ->
-                return (rspBody, mempty, StatusOk, "")
-
-    server2ServerPlugin _ctx md = do
-      print md
-      checkMD "server2 sees server1's auth metadata." [("foo1", "bar1")] md
-      -- TODO: this assert fails
-      checkMD "server2 sees client's auth metadata." [("foo", "bar")] md
-      return $ AuthProcessorResult mempty mempty StatusOk ""
-
-    server2ServerConf =
-      defServerConf
-        { sslConfig =
-            Just
-              ( ServerSSLConfig
-                  Nothing
-                  "tests/ssl/localhost.key"
-                  "tests/ssl/localhost.crt"
-                  SslDontRequestClientCertificate
-                  (Just server2ServerPlugin)
-              )
-        , methodsToRegisterNormal = ["/foo"]
-        , port = 50052
-        }
-
-    server2 = withGRPC $ \g -> withServer g server2ServerConf $ \s -> do
-      let rm = head (normalMethods s)
-      serverHandleNormalCall s rm mempty $ \_call -> do
-        return ("server2 reply", mempty, StatusOk, "")
 
 testServerCancel :: TestTree
 testServerCancel =
@@ -837,43 +724,6 @@ testClientServerCompression =
         []
         []
         [CompressionAlgArg GrpcCompressDeflate]
-        Nothing
-    server = TestServer sconf $ \s -> do
-      let rm = head (normalMethods s)
-      serverHandleNormalCall s rm dummyMeta $ \sc -> do
-        payload sc @?= "hello"
-        return ("hello", dummyMeta, StatusOk, StatusDetails "")
-      return ()
-
-testClientServerCompressionLvl :: TestTree
-testClientServerCompressionLvl =
-  csTest' "client/server compression: no errors" client server
-  where
-    cconf =
-      ClientConfig
-        "localhost:50051"
-        [CompressionLevelArg GrpcCompressLevelHigh]
-        Nothing
-        Nothing
-    client = TestClient cconf $ \c -> do
-      rm <- clientRegisterMethodNormal c "/foo"
-      clientRequest c rm 1 "hello" mempty >>= do
-        checkReqRslt $ \NormalRequestResult{..} -> do
-          rspCode @?= StatusOk
-          rspBody @?= "hello"
-          details @?= ""
-          initMD @?= dummyMeta
-          trailMD @?= dummyMeta
-      return ()
-    sconf =
-      ServerConfig
-        "localhost"
-        50051
-        ["/foo"]
-        []
-        []
-        []
-        [CompressionLevelArg GrpcCompressLevelLow]
         Nothing
     server = TestServer sconf $ \s -> do
       let rm = head (normalMethods s)
@@ -1263,11 +1113,6 @@ dummyHandler ::
   IO (ByteString, MetadataMap, StatusCode, StatusDetails)
 dummyHandler _ = return dummyResp
 
-dummyResult' ::
-  StatusDetails ->
-  IO (ByteString, MetadataMap, StatusCode, StatusDetails)
-dummyResult' = return . (mempty,mempty,StatusOk,)
-
 nop :: (Monad m) => a -> m ()
 nop = const (return ())
 
@@ -1314,11 +1159,6 @@ checkMD desc expected actual =
 
 checkReqRslt :: (Show a) => (b -> Assertion) -> Either a b -> Assertion
 checkReqRslt = either clientFail
-
--- | The consumer which asserts that the next value it consumes is equal to the
--- given value; string parameter used as in 'assertEqual'.
-assertConsumeEq :: (Eq a, Show a) => String -> a -> P.Consumer a IO ()
-assertConsumeEq s v = P.lift . assertEqual s v =<< P.await
 
 clientFail :: (Show a) => a -> Assertion
 clientFail = assertFailure . ("Client error: " ++) . show

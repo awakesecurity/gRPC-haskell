@@ -7,7 +7,6 @@
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
-{-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeFamilies #-}
 
 -- | This module defines data structures and operations pertaining to registered
@@ -123,12 +122,6 @@ methodName (RegisteredMethodNormal x _ _) = x
 methodName (RegisteredMethodClientStreaming x _ _) = x
 methodName (RegisteredMethodServerStreaming x _ _) = x
 methodName (RegisteredMethodBiDiStreaming x _ _) = x
-
-methodEndpoint :: RegisteredMethod mt -> Endpoint
-methodEndpoint (RegisteredMethodNormal _ x _) = x
-methodEndpoint (RegisteredMethodClientStreaming _ x _) = x
-methodEndpoint (RegisteredMethodServerStreaming _ x _) = x
-methodEndpoint (RegisteredMethodBiDiStreaming _ x _) = x
 
 methodHandle :: RegisteredMethod mt -> C.CallHandle
 methodHandle (RegisteredMethodNormal _ _ x) = x

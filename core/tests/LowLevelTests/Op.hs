@@ -94,10 +94,3 @@ clientRecvOps =
   , OpRecvMessage
   , OpRecvStatusOnClient
   ]
-
-serverEmptyRecvOps :: [Op]
-serverEmptyRecvOps =
-  [ OpSendInitialMetadata mempty
-  , OpRecvMessage
-  , OpRecvCloseOnServer
-  ]

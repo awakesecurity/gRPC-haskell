@@ -1,4 +1,5 @@
 dist
+dist-depcheck/
 .stack-work/
 stack*.lock
 *.pyc

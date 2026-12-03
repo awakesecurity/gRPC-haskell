@@ -42,9 +42,6 @@ instance Storable ChannelArgs where
 
 {#fun create_arg_array as ^ {`Int'} -> `GrpcArg'#}
 
-data ArgValue = StringArg String | IntArg Int
-  deriving (Show, Eq)
-
 -- | Supported arguments for a channel. More cases will be added as we figure
 -- out what they are.
 data Arg = CompressionAlgArg CompressionAlgorithm

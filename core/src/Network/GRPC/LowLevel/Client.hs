@@ -191,16 +191,6 @@ clientRegisterMethodBiDiStreaming c meth = do
   h <- clientRegisterMethod c meth
   return $ RegisteredMethodBiDiStreaming meth e h
 
--- | Create a new call on the client for a registered method.
--- Returns 'Left' if the CQ is shutting down or if the job to create a call
--- timed out.
-clientCreateCall ::
-  Client ->
-  RegisteredMethod mt ->
-  TimeoutSeconds ->
-  IO (Either GRPCIOError ClientCall)
-clientCreateCall c rm ts = clientCreateCallParent c rm ts Nothing
-
 -- | For servers that act as clients to other gRPC servers, this version creates
 -- a client call with an optional parent server call. This allows for cascading
 -- call cancellation from the `ServerCall` to the `ClientCall`.
