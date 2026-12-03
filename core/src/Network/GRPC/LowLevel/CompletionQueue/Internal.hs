@@ -30,6 +30,7 @@ import Control.Exception (
   try,
  )
 import Control.Monad
+import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.StablePtr (
   StablePtr,
@@ -317,14 +318,15 @@ startDispatcher cq = async (supervise `finally` release)
 -- shuts down. If the waiter has already given up, its abandon handler runs
 -- here instead, with exceptions logged so they cannot stop delivery.
 dispatcher :: C.CompletionQueue -> IO ()
-dispatcher cq = C.withInfiniteDeadline loop
+dispatcher cq = C.withInfiniteDeadline (alloca . loop)
   where
-    loop :: C.CTimeSpecPtr -> IO ()
-    loop deadline = do
-      ev <- C.grpcCompletionQueueNext cq deadline C.reserved
+    loop :: C.CTimeSpecPtr -> Ptr C.Event -> IO ()
+    loop deadline evPtr = do
+      C.grpcCompletionQueueNext cq deadline C.reserved evPtr
+      ev <- peek evPtr
       case C.eventCompletionType ev of
         C.QueueShutdown -> return ()
-        C.QueueTimeout -> loop deadline
+        C.QueueTimeout -> loop deadline evPtr
         C.OpComplete -> do
           let C.Tag p = C.eventTag ev
           unless (p == nullPtr) $ do
@@ -336,7 +338,7 @@ dispatcher cq = C.withInfiniteDeadline loop
               Just (Left abandon) -> abandon ev `catch` abandonFailed
               _ -> pure ()
           grpcDebug $ "dispatcher: delivered " ++ show ev
-          loop deadline
+          loop deadline evPtr
 
 -- | Shut down the queue and wait up to 5 seconds for the dispatcher to drain
 -- it, returning 'GRPCIOShutdownFailure' if it does not. New operations are

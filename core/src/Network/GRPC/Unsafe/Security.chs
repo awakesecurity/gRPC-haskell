@@ -5,13 +5,13 @@
 
 module Network.GRPC.Unsafe.Security where
 
-import Control.Exception (bracket)
+import Control.Exception (bracket, mask_)
 import Data.ByteString (ByteString, useAsCString, packCString, packCStringLen)
 import Data.Coerce (coerce)
 import Foreign.C.String (CString)
 import Foreign.C.Types
 import Foreign.Storable
-import Foreign.Marshal.Alloc (free)
+import Foreign.Marshal.Alloc (allocaBytesAligned)
 import Foreign.Ptr (nullPtr, FunPtr, Ptr, castPtr)
 import Network.GRPC.LowLevel.GRPC.MetadataMap (MetadataMap)
 
@@ -56,8 +56,12 @@ instance Storable AuthContext where
 withAuthPropertyIterator :: AuthContext
                             -> (AuthPropertyIterator -> IO a)
                             -> IO a
-withAuthPropertyIterator ctx = bracket (authContextPropertyIterator ctx)
-                                       (free . coerce)
+withAuthPropertyIterator ctx f =
+  allocaBytesAligned {#sizeof grpc_auth_property_iterator#}
+                     {#alignof grpc_auth_property_iterator#} $ \p -> do
+    let i = AuthPropertyIterator p
+    authContextPropertyIterator ctx i
+    f i
 
 -- | Represents one key/value pair in an 'AuthContext'.
 data AuthProperty = AuthProperty
@@ -91,10 +95,6 @@ authMetadataContextMarshal p =
    <*> (({#get auth_metadata_context->method_name #} p) >>= packCString)
    <*> ({#get auth_metadata_context->channel_auth_context#} p)
 
-{#pointer *metadata_credentials_plugin as ^ newtype#}
-
-{#pointer *auth_metadata_processor as ^ newtype#}
-
 {#enum ssl_client_certificate_request_type as ^ {underscoreToCase}
   deriving (Eq, Ord, Bounded, Show)#}
 
@@ -114,7 +114,7 @@ addAuthProperty ctx prop =
 -- * Property Iteration
 
 {#fun unsafe auth_context_property_iterator_ as ^
-  {`AuthContext'} -> `AuthPropertyIterator'#}
+  {`AuthContext', `AuthPropertyIterator'} -> `()'#}
 
 {#fun unsafe auth_property_iterator_next as ^
   {`AuthPropertyIterator'} -> `Ptr AuthProperty' coerce#}
@@ -257,11 +257,9 @@ type CDoneCallback = Ptr ()
 foreign import ccall "dynamic"
   unwrapDoneCallback :: FunPtr CDoneCallback -> CDoneCallback
 
-{#fun server_credentials_set_auth_metadata_processor_ as ^
-  {`ServerCredentials', `AuthMetadataProcessor'} -> `()'#}
-
-foreign import ccall "grpc_haskell.h mk_auth_metadata_processor"
-  mkAuthMetadataProcessor :: FunPtr CAuthProcess -> IO AuthMetadataProcessor
+foreign import ccall "grpc_haskell.h server_credentials_set_auth_metadata_processor"
+  serverCredentialsSetAuthMetadataProcessor
+    :: ServerCredentials -> FunPtr CAuthProcess -> IO ()
 
 data AuthProcessorResult = AuthProcessorResult
   { resultConsumedMetadata :: MetadataMap
@@ -305,11 +303,10 @@ convertProcessor f = \_state authCtx inMeta numMeta callBack userDataPtr -> do
 
 -- | Sets the custom metadata processor for the given server credentials.
 setMetadataProcessor :: ServerCredentials -> ProcessMeta -> IO ()
-setMetadataProcessor creds processor = do
+setMetadataProcessor creds processor = mask_ $ do
   let rawProcessor = convertProcessor processor
   rawProcessorPtr <- mkAuthProcess rawProcessor
-  metaProcessor <- mkAuthMetadataProcessor rawProcessorPtr
-  serverCredentialsSetAuthMetadataProcessor creds metaProcessor
+  serverCredentialsSetAuthMetadataProcessor creds rawProcessorPtr
 
 -- * Client-side metadata plugins
 
@@ -356,15 +353,21 @@ convertMetadataCreate f = \authCtxPtr doneCallback userDataPtr -> do
       let status = fromIntegral $ fromEnum clientResultStatus
       cb userDataPtr meta (fromIntegral metaLen) status details
 
-foreign import ccall "grpc_haskell.h mk_metadata_client_plugin"
-  mkMetadataClientPlugin :: FunPtr CGetMetadata -> IO MetadataCredentialsPlugin
+foreign import ccall "grpc_haskell.h metadata_credentials_create_from_plugin"
+  metadataCredentialsCreateFromPlugin
+    :: FunPtr CGetMetadata -> IO CallCredentials
 
-{#fun metadata_credentials_create_from_plugin_ as ^
-  {`MetadataCredentialsPlugin'} -> `CallCredentials' #}
+{#fun unsafe call_credentials_release as ^
+  {`CallCredentials'} -> `()'#}
 
 createCustomCallCredentials :: ClientMetadataCreate -> IO CallCredentials
-createCustomCallCredentials create = do
+createCustomCallCredentials create = mask_ $ do
   let rawCreate = convertMetadataCreate create
   rawCreatePtr <- mkCGetMetadata rawCreate
-  plugin <- mkMetadataClientPlugin rawCreatePtr
-  metadataCredentialsCreateFromPlugin plugin
+  metadataCredentialsCreateFromPlugin rawCreatePtr
+
+withCustomCallCredentials :: ClientMetadataCreate
+                             -> (CallCredentials -> IO a)
+                             -> IO a
+withCustomCallCredentials create =
+  bracket (createCustomCallCredentials create) callCredentialsRelease

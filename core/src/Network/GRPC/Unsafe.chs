@@ -7,7 +7,6 @@ import Control.Monad
 
 import Data.ByteString (ByteString, useAsCString)
 
-import Foreign.Marshal.Alloc (free)
 import Foreign.Ptr
 import Foreign.Storable
 import GHC.Exts (IsString(..))
@@ -132,16 +131,6 @@ instance Storable Event where
     {#set grpc_event.success#} p $ if s then 1 else 0
     {#set grpc_event.tag#} p (unTag t)
 
--- | Used to unwrap structs from pointers. This is all part of a workaround
--- because the C FFI can't return raw structs directly. So we wrap the C
--- function, mallocing a temporary pointer. This function peeks the struct
--- within the pointer, then frees it.
-castPeek :: Storable b => Ptr a -> IO b
-castPeek p = do
-  val <- peek (castPtr p)
-  free p
-  return val
-
 {#enum grpc_connectivity_state as ConnectivityState {underscoreToCase}
   deriving (Show, Eq)#}
 
@@ -168,10 +157,11 @@ grpcCppVersionMinor = {#const GRPC_CPP_VERSION_MINOR #}
 
 -- | Block until we get the next event off the given 'CompletionQueue',
 -- using the given 'CTimeSpecPtr' as a deadline specifying the max amount of
--- time to block.
+-- time to block, and write the event to the given pointer.
 {#fun grpc_completion_queue_next_ as ^
-  {`CompletionQueue', `CTimeSpecPtr',unReserved `Reserved'}
-  -> `Event' castPeek*#}
+  {`CompletionQueue', `CTimeSpecPtr',unReserved `Reserved',
+   castPtr `Ptr Event'}
+  -> `()'#}
 
 -- | Stops a completion queue. After all events are drained,
 -- 'grpcCompletionQueueNext' will yield 'QueueShutdown' and then it is safe to
@@ -208,12 +198,12 @@ grpcCppVersionMinor = {#const GRPC_CPP_VERSION_MINOR #}
 
 {#fun grpc_channel_destroy as ^ {`Channel'} -> `()'#}
 
--- | Starts executing a batch of ops in the given 'OpArray'. Does not block.
+-- | Starts executing the ops of the given 'Batch'. Does not block.
 -- When complete, an event identified by the given 'Tag'
 -- will be pushed onto the 'CompletionQueue' that was associated with the given
 -- 'Call' when the 'Call' was created.
-{#fun unsafe grpc_call_start_batch as ^
-  {`Call', `OpArray', `Int', unTag `Tag',unReserved `Reserved'} -> `CallError'#}
+{#fun unsafe batch_start as ^
+  {`Call', `Batch', unTag `Tag'} -> `CallError'#}
 
 {#fun grpc_call_cancel as ^ {`Call',unReserved `Reserved'} -> `()'#}
 

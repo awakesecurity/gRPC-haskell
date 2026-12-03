@@ -5,9 +5,12 @@
 
 module Network.GRPC.Unsafe.Op where
 
+import Control.Monad (when)
+
+import Data.ByteString (ByteString, useAsCStringLen)
 import Data.Data (Data)
 
-import Foreign.C.Types
+import Foreign.C.String (CString)
 import Foreign.Ptr
 
 import GHC.Generics (Generic)
@@ -36,88 +39,88 @@ import Language.Haskell.TH.Syntax (Lift)
     deriving (Bounded, Data, Eq, Generic, Lift, Ord, Read, Show)
   #}
 
--- | Allocates space for a 'StatusCode' and returns a pointer to it. Used to
--- receive a status code from the server with 'opRecvStatusClient'.
-{#fun unsafe create_status_code_ptr as ^ {} -> `Ptr StatusCode' castPtr#}
+-- Batch -----------------------------------------------------------------------
 
-{#fun unsafe deref_status_code_ptr as ^ {castPtr `Ptr StatusCode'} -> `StatusCode'#}
+-- | The ops of one batch together with every buffer they send or receive,
+-- allocated and freed together. Each kind of op can be added at most once.
+{#pointer *grpc_haskell_batch as Batch newtype #}
 
-{#fun unsafe destroy_status_code_ptr as ^ {castPtr `Ptr StatusCode'} -> `()' #}
+deriving instance Show Batch
 
---------------------------------------------------------------------------------
+{#fun unsafe batch_create as batchCreate_ {`Int'} -> `Batch'#}
 
--- NOTE: We don't alloc the space for the enum in Haskell because enum size is
--- implementation-dependent. See:
--- http://stackoverflow.com/questions/1113855/is-the-sizeofenum-sizeofint-always
+-- | Allocate a 'Batch' that can send the given number of metadata pairs. Free
+-- it with 'batchDestroy'.
+batchCreate :: Int -> IO Batch
+batchCreate n = do
+  b@(Batch p) <- batchCreate_ n
+  when (p == nullPtr) $
+    ioError (userError "batchCreate: out of memory")
+  pure b
 
--- | Represents an array of ops to be passed to 'grpcCallStartBatch'.
--- Create an array with 'opArrayCreate', then create individual ops in the array
--- using the op* functions. For these functions, the first two arguments are
--- always the OpArray to mutate and the index in the array at which to create
--- the new op. After processing the batch and getting out any results, call
--- 'opArrayDestroy'.
-{#pointer
+-- | Free a 'Batch' and everything its ops sent or received.
+{#fun unsafe batch_destroy as ^ {`Batch'} -> `()'#}
 
-  *grpc_op as OpArray newtype
-  #}
+-- | Add a GRPC_OP_SEND_INITIAL_METADATA op that sends the given number of
+-- metadata pairs, and return the pairs for the caller to set.
+{#fun unsafe batch_send_initial_metadata as ^
+  {`Batch', `Int'} -> `MetadataKeyValPtr'#}
 
-deriving instance Show OpArray
+{#fun unsafe batch_send_message as batchSendMessage'
+  {`Batch', `CString', `Int'} -> `()'#}
 
--- | Creates an empty 'OpArray' with space for the given number of ops.
-{#fun unsafe op_array_create as ^ {`Int'} -> `OpArray'#}
+-- | Add a GRPC_OP_SEND_MESSAGE op that sends a copy of the given message.
+batchSendMessage :: Batch -> ByteString -> IO ()
+batchSendMessage b bs =
+  useAsCStringLen bs $ \(str, len) -> batchSendMessage' b str len
 
--- | Destroys an 'OpArray' of the given size.
-{#fun unsafe op_array_destroy as ^ {`OpArray', `Int'} -> `()'#}
+-- | Add a GRPC_OP_SEND_CLOSE_FROM_CLIENT op.
+{#fun unsafe batch_send_close_from_client as ^ {`Batch'} -> `()'#}
 
--- | Creates an op of type GRPC_OP_SEND_INITIAL_METADATA at the specified
--- index of the given 'OpArray', containing the given
--- metadata. The metadata is copied and can be destroyed after calling this
--- function.
-{#fun unsafe op_send_initial_metadata as ^
-  {`OpArray', `Int', `MetadataKeyValPtr', `Int'} -> `()'#}
+{#fun unsafe batch_send_status_from_server as batchSendStatusFromServer'
+  {`Batch', `Int', `StatusCode', `CString', `Int'} -> `MetadataKeyValPtr'#}
 
--- | Creates an op of type GRPC_OP_SEND_MESSAGE at the specified index of
--- the given 'OpArray'. The given 'ByteBuffer' is
--- copied and can be destroyed after calling this function.
-{#fun unsafe op_send_message as ^ {`OpArray', `Int', `ByteBuffer'} -> `()'#}
+-- | Add a GRPC_OP_SEND_STATUS_FROM_SERVER op that sends the given status, a
+-- copy of the given details, and the given number of trailing metadata pairs,
+-- and return the pairs for the caller to set.
+batchSendStatusFromServer ::
+  Batch -> Int -> StatusCode -> ByteString -> IO MetadataKeyValPtr
+batchSendStatusFromServer b n code details =
+  useAsCStringLen details $ \(str, len) ->
+    batchSendStatusFromServer' b n code str len
 
--- | Creates an 'Op' of type GRPC_OP_SEND_CLOSE_FROM_CLIENT at the specified
--- index of the given 'OpArray'.
-{#fun unsafe op_send_close_client as ^ {`OpArray', `Int'} -> `()'#}
+-- | Add a GRPC_OP_RECV_INITIAL_METADATA op. Read its result with
+-- 'batchGetRecvInitialMetadata'.
+{#fun unsafe batch_recv_initial_metadata as ^ {`Batch'} -> `()'#}
 
--- | Creates an op of type GRPC_OP_RECV_INITIAL_METADATA at the specified
--- index of the given 'OpArray', and ties the given
--- 'MetadataArray' pointer to that op so that the received metadata can be
--- accessed. It is the user's responsibility to destroy the 'MetadataArray'.
-{#fun unsafe op_recv_initial_metadata as ^
-  {`OpArray', `Int',id `Ptr MetadataArray'} -> `()'#}
+-- | Add a GRPC_OP_RECV_MESSAGE op. Read its result with 'batchGetRecvMessage'.
+{#fun unsafe batch_recv_message as ^ {`Batch'} -> `()'#}
 
--- | Creates an op of type GRPC_OP_RECV_MESSAGE at the specified index of the
--- given 'OpArray', and ties the given
--- 'ByteBuffer' pointer to that op so that the received message can be
--- accessed. It is the user's responsibility to destroy the 'ByteBuffer'.
-{#fun unsafe op_recv_message as ^ {`OpArray', `Int',id `Ptr ByteBuffer'} -> `()'#}
+-- | Add a GRPC_OP_RECV_STATUS_ON_CLIENT op. Read its result with
+-- 'batchGetRecvTrailingMetadata', 'batchGetRecvStatus' and
+-- 'batchGetRecvStatusDetails'.
+{#fun unsafe batch_recv_status_on_client as ^ {`Batch'} -> `()'#}
 
--- | Creates an op of type GRPC_OP_RECV_STATUS_ON_CLIENT at the specified
--- index of the given 'OpArray', and ties all the
--- input pointers to that op so that the results of the receive can be
--- accessed. It is the user's responsibility to free all the input args after
--- this call.
-{#fun unsafe op_recv_status_client as ^
-  {`OpArray', `Int',id `Ptr MetadataArray', castPtr `Ptr StatusCode',
-   `Slice'}
-  -> `()'#}
+-- | Add a GRPC_OP_RECV_CLOSE_ON_SERVER op. Read its result with
+-- 'batchGetRecvCancelled'.
+{#fun unsafe batch_recv_close_on_server as ^ {`Batch'} -> `()'#}
 
--- | Creates an op of type GRPC_OP_RECV_CLOSE_ON_SERVER at the specified index
--- of the given 'OpArray', and ties the input
--- pointer to that op so that the result of the receive can be accessed. It is
--- the user's responsibility to free the pointer.
-{#fun unsafe op_recv_close_server as ^ {`OpArray', `Int', id `Ptr CInt'} -> `()'#}
+-- | The received initial metadata, owned by the 'Batch'.
+{#fun unsafe batch_get_recv_initial_metadata as ^
+  {`Batch'} -> `MetadataArray'#}
 
--- | Creates an op of type GRPC_OP_SEND_STATUS_FROM_SERVER at the specified
--- index of the given 'OpArray'. The given
--- Metadata and string are copied when creating the op, and can be safely
--- destroyed immediately after calling this function.
-{#fun unsafe op_send_status_server as ^
-  {`OpArray', `Int', `Int', `MetadataKeyValPtr', `StatusCode', `Slice'}
-  -> `()'#}
+-- | The received message, owned by the 'Batch'. Null if no message arrived.
+{#fun unsafe batch_get_recv_message as ^ {`Batch'} -> `ByteBuffer'#}
+
+-- | The received trailing metadata, owned by the 'Batch'.
+{#fun unsafe batch_get_recv_trailing_metadata as ^
+  {`Batch'} -> `MetadataArray'#}
+
+-- | The received status code.
+{#fun unsafe batch_get_recv_status as ^ {`Batch'} -> `StatusCode'#}
+
+-- | The received status details, owned by the 'Batch'.
+{#fun unsafe batch_get_recv_status_details as ^ {`Batch'} -> `Slice'#}
+
+-- | Whether the call was cancelled.
+{#fun unsafe batch_get_recv_cancelled as ^ {`Batch'} -> `Bool'#}

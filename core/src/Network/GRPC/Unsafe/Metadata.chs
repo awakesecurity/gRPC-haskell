@@ -24,9 +24,9 @@ import Network.GRPC.LowLevel.GRPC.MetadataMap (MetadataMap)
 
 deriving instance Show MetadataKeyValPtr
 
--- | Represents a pointer to a grpc_metadata_array. Must be destroyed with
--- 'metadataArrayDestroy'. This type is intended for receiving metadata.
--- This can be populated by passing it to e.g. 'grpcServerRequestCall'.
+-- | Represents a pointer to a grpc_metadata_array. This type is intended for
+-- receiving metadata. This can be populated by passing it to e.g.
+-- 'grpcServerRequestCall'.
 {#pointer *grpc_metadata_array as MetadataArray newtype#}
 
 deriving instance Show MetadataArray
@@ -42,18 +42,12 @@ instance Storable MetadataArray where
   peek p = fmap MetadataArray (peek (castPtr p))
   poke p (MetadataArray r) = poke (castPtr p) r
 
--- | Create an empty 'MetadataArray'. Returns a pointer to it so that we can
--- pass it to the appropriate op creation functions.
-{#fun unsafe metadata_array_create as ^ {} -> `Ptr MetadataArray' id#}
-
-{#fun unsafe metadata_array_destroy as ^ {id `Ptr MetadataArray'} -> `()'#}
-
 -- Note: I'm pretty sure we must call out to C to allocate these
 -- because they are nested structs.
 -- | Allocates space for exactly n metadata key/value pairs.
 {#fun unsafe metadata_alloc as ^ {`Int'} -> `MetadataKeyValPtr'#}
 
-{#fun unsafe metadata_free as ^ {`MetadataKeyValPtr'} -> `()'#}
+{#fun unsafe metadata_free as ^ {`MetadataKeyValPtr', `Int'} -> `()'#}
 
 -- | Sets a metadata key/value pair at the given index in the
 -- 'MetadataKeyValPtr'. No error checking is performed to ensure the index is
@@ -76,11 +70,8 @@ setMetadataKeyVal k v m i =
 {#fun unsafe get_metadata_val as getMetadataVal'
   {`MetadataKeyValPtr', `Int'} -> `Slice'#}
 
-withMetadataArrayPtr :: (Ptr MetadataArray -> IO a) -> IO a
-withMetadataArrayPtr = bracket metadataArrayCreate metadataArrayDestroy
-
 withMetadataKeyValPtr :: Int -> (MetadataKeyValPtr -> IO a) -> IO a
-withMetadataKeyValPtr i f = bracket (metadataAlloc i) metadataFree f
+withMetadataKeyValPtr i f = bracket (metadataAlloc i) (`metadataFree` i) f
 
 getMetadataKey :: MetadataKeyValPtr -> Int -> IO ByteString
 getMetadataKey m = getMetadataKey' m >=> sliceToByteString
@@ -93,15 +84,15 @@ createMetadata :: MetadataMap -> IO (MetadataKeyValPtr, Int)
 createMetadata m = do
   let indexedKeyVals = zip [0..] $ toList m
       l = length indexedKeyVals
-  metadata <- metadataAlloc l
-  forM_ indexedKeyVals $ \(i,(k,v)) -> setMetadataKeyVal k v metadata i
-  return (metadata, l)
+  bracketOnError (metadataAlloc l) (`metadataFree` l) $ \metadata -> do
+    forM_ indexedKeyVals $ \(i,(k,v)) -> setMetadataKeyVal k v metadata i
+    return (metadata, l)
 
 withPopulatedMetadataKeyValPtr :: MetadataMap
                                   -> ((MetadataKeyValPtr, Int) -> IO a)
                                   -> IO a
 withPopulatedMetadataKeyValPtr m = bracket (createMetadata m)
-                                           (metadataFree . fst)
+                                           (uncurry metadataFree)
 
 getAllMetadataArray :: MetadataArray -> IO MetadataMap
 getAllMetadataArray m = do

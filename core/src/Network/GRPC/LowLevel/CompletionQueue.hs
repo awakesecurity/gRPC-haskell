@@ -72,22 +72,21 @@ createCompletionQueue _ = do
   dispatcherThread <- startDispatcher unsafeCQ
   pure CompletionQueue{..}
 
--- | Very simple wrapper around 'grpcCallStartBatch'. Returns
--- 'GRPCIOCallError' if 'grpcCallStartBatch' returns a non-OK code.
+-- | Very simple wrapper around 'batchStart'. Returns
+-- 'GRPCIOCallError' if 'batchStart' returns a non-OK code.
 startBatch ::
   C.Call ->
-  C.OpArray ->
-  Int ->
+  C.Batch ->
   C.Tag ->
   IO (Either GRPCIOError ())
-startBatch call opArray opArraySize tag =
+startBatch call batch tag =
   fmap throwIfCallError $ do
     grpcDebug $
       "startBatch: calling grpc_call_start_batch with pointers: "
         ++ show call
         ++ " "
-        ++ show opArray
-    C.grpcCallStartBatch call opArray opArraySize tag C.reserved
+        ++ show batch
+    C.batchStart call batch tag
 
 channelCreateCall ::
   C.Channel ->

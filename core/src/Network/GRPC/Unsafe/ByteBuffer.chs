@@ -9,11 +9,13 @@ module Network.GRPC.Unsafe.ByteBuffer where
 
 #include <grpc_haskell.h>
 
-{#import Network.GRPC.Unsafe.Slice#}
-import Control.Exception (bracket)
+import Control.Exception (bracket_)
+import Control.Monad (unless)
 import qualified Data.ByteString as B
+import qualified Data.ByteString.Internal as BI
+import Data.Word (Word8)
+import Foreign.Marshal.Alloc (allocaBytesAligned)
 import Foreign.Ptr
-import Foreign.C.Types
 import Foreign.Storable
 
 -- | Represents a pointer to a gRPC byte buffer containing 1 or more 'Slice's.
@@ -34,40 +36,35 @@ instance Storable ByteBuffer where
 --works fine in the same code, though. Until I find a workaround, going to free
 --everything by hand.
 
--- | Represents a pointer to a ByteBufferReader. Must be destroyed manually with
--- 'byteBufferReaderDestroy'.
+-- | Represents a pointer to a ByteBufferReader. Must be initialized with
+-- 'grpcByteBufferReaderInit' and destroyed with 'grpcByteBufferReaderDestroy'.
 {#pointer *grpc_byte_buffer_reader as ByteBufferReader newtype #}
-
--- | Creates a pointer to a 'ByteBuffer'. This is used to receive data when
--- creating a GRPC_OP_RECV_MESSAGE op.
-{#fun unsafe create_receiving_byte_buffer as ^ {} -> `Ptr ByteBuffer' id#}
-
-{#fun unsafe destroy_receiving_byte_buffer as ^ {id `Ptr ByteBuffer'} -> `()'#}
-
--- | Takes an array of slices and the length of the array and returns a
--- 'ByteBuffer'.
-{#fun grpc_raw_byte_buffer_create as ^ {`Slice', `CULong'} -> `ByteBuffer'#}
 
 {#fun unsafe grpc_byte_buffer_destroy as ^ {`ByteBuffer'} -> `()'#}
 
-{#fun unsafe byte_buffer_reader_create as ^ {`ByteBuffer'} -> `ByteBufferReader'#}
+{#fun unsafe grpc_byte_buffer_reader_init as ^
+  {`ByteBufferReader', `ByteBuffer'} -> `Bool'#}
 
-{#fun unsafe byte_buffer_reader_destroy as ^ {`ByteBufferReader'} -> `()'#}
+{#fun unsafe grpc_byte_buffer_reader_destroy as ^ {`ByteBufferReader'} -> `()'#}
 
--- | Returns a 'Slice' containing the entire contents of the 'ByteBuffer' being
--- read by the given 'ByteBufferReader'.
-{#fun unsafe grpc_byte_buffer_reader_readall_ as ^ {`ByteBufferReader'} -> `Slice'#}
+-- | Returns the number of bytes the given 'ByteBufferReader' has to read.
+{#fun unsafe byte_buffer_reader_length as ^ {`ByteBufferReader'} -> `Int'#}
 
--- Creates a 'ByteBuffer'. We also return the slice we needed to allocate to
--- create it. It is the caller's responsibility to free both when finished using
--- the byte buffer.
-createByteBuffer :: B.ByteString -> IO (ByteBuffer, Slice)
-createByteBuffer bs = do
-  slice <- byteStringToSlice bs
-  bb <- grpcRawByteBufferCreate slice 1
-  return (bb, slice)
+-- | Copies the entire contents of the 'ByteBuffer' being read by the given
+-- 'ByteBufferReader' to the given pointer.
+{#fun unsafe byte_buffer_reader_copy as ^
+  {`ByteBufferReader', castPtr `Ptr Word8'} -> `()'#}
 
 copyByteBufferToByteString :: ByteBuffer -> IO B.ByteString
-copyByteBufferToByteString bb = do
-  bracket (byteBufferReaderCreate bb) byteBufferReaderDestroy $ \bbr -> do
-    bracket (grpcByteBufferReaderReadall bbr) freeSlice sliceToByteString
+copyByteBufferToByteString bb =
+  allocaBytesAligned {#sizeof grpc_byte_buffer_reader#}
+                     {#alignof grpc_byte_buffer_reader#} $ \p -> do
+    let reader = ByteBufferReader p
+    bracket_ (initReader reader) (grpcByteBufferReaderDestroy reader) $ do
+      len <- byteBufferReaderLength reader
+      BI.create len (byteBufferReaderCopy reader)
+  where
+    initReader reader = do
+      ok <- grpcByteBufferReaderInit reader bb
+      unless ok $
+        ioError (userError "copyByteBufferToByteString: cannot read byte buffer")

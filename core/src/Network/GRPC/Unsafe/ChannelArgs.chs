@@ -4,6 +4,7 @@ module Network.GRPC.Unsafe.ChannelArgs where
 
 import           Control.Exception
 import           Control.Monad
+import           Foreign.C.Types (CInt)
 import           Foreign.Marshal.Alloc (malloc, free)
 import           Foreign.Storable
 import           Numeric.Natural
@@ -69,10 +70,10 @@ createArg array (UserAgentSuffix suffix) i =
   createStringArg array i UserAgentSuffixKey suffix
 createArg array (MaxReceiveMessageLength n) i =
   createIntArg array i MaxReceiveMessageLengthKey $
-    fromIntegral (min n (fromIntegral (maxBound :: Int)))
+    fromIntegral (min n (fromIntegral (maxBound :: CInt)))
 createArg array (MaxMetadataSize n) i =
   createIntArg array i MaxMetadataSizeKey $
-    fromIntegral (min n (fromIntegral (maxBound :: Int)))
+    fromIntegral (min n (fromIntegral (maxBound :: CInt)))
 
 createChannelArgs :: [Arg] -> IO GrpcChannelArgs
 createChannelArgs args = do
@@ -86,8 +87,8 @@ createChannelArgs args = do
 destroyChannelArgs :: GrpcChannelArgs -> IO ()
 destroyChannelArgs ptr =
   do ChannelArgs{..} <- peek ptr
-     destroyArgArray channelArgsArray channelArgsN
      free ptr
+     destroyArgArray channelArgsArray channelArgsN
 
 withChannelArgs :: [Arg] -> (GrpcChannelArgs -> IO a) -> IO a
 withChannelArgs args f = bracket (createChannelArgs args) destroyChannelArgs f

@@ -20,10 +20,12 @@ import Control.Concurrent (
 import Control.Concurrent.Async
 import Control.Exception (
   AsyncException,
+  ErrorCall (..),
   MaskingState (..),
   catch,
   finally,
   getMaskingState,
+  try,
   uninterruptibleMask_,
  )
 import Control.Monad
@@ -33,14 +35,19 @@ import Data.ByteString (
   isPrefixOf,
   isSuffixOf,
  )
+import qualified Data.ByteString as B
 import Data.Either (isLeft)
+import Data.IORef (IORef, mkWeakIORef, newIORef, readIORef)
 import Data.List (find)
 import qualified Data.Map.Strict as M
+import Data.Maybe (isNothing)
 import qualified Data.Set as S
 import GHC.Conc (readTVarIO)
 import GHC.Exts (fromList, toList)
 import Network.GRPC.LowLevel
+import Network.GRPC.LowLevel.Call (ClientCall (unsafeCC))
 import qualified Network.GRPC.LowLevel.Call.Unregistered as U
+import Network.GRPC.LowLevel.Client (Client (clientCQ))
 import qualified Network.GRPC.LowLevel.Client.Unregistered as U
 import Network.GRPC.LowLevel.CompletionQueue (
   createCompletionQueue,
@@ -49,16 +56,20 @@ import Network.GRPC.LowLevel.CompletionQueue (
   startCompletion,
  )
 import Network.GRPC.LowLevel.GRPC (startGRPC, stopGRPC, threadDelaySecs)
+import Network.GRPC.LowLevel.Op (runOps)
 import Network.GRPC.LowLevel.Server (
   Server (outstandingForks, serverShuttingDown),
   forkServer,
  )
 import qualified Network.GRPC.LowLevel.Server.Unregistered as U
 import Network.GRPC.Unsafe (
+  CallError (..),
   grpcCppVersionMajor,
   grpcCppVersionMinor,
   grpcIsInitialized,
  )
+import System.Mem (performMajorGC)
+import System.Mem.Weak (deRefWeak)
 import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.HUnit as HU (
@@ -109,6 +120,10 @@ lowLevelTests =
     , testRunCompletionMasked
     , testStopServerInterrupted
     , testForkServerDuringStop
+    , testAuthCallbacksReleased
+    , testBatchRepeatedOp
+    , testBatchBuildFailure
+    , testLargePayload
     ]
 
 testGRPCBracket :: TestTree
@@ -736,8 +751,9 @@ testClientMaxReceiveMessageLengthChannelArg :: TestTree
 testClientMaxReceiveMessageLengthChannelArg = do
   testGroup
     "max receive message length channel arg (client channel)"
-    [ csTest' "payload size < small bound succeeds" shouldSucceed server
+    [ csTest' "payload size < small bound succeeds" (shouldSucceed 4) server
     , csTest' "payload size > small bound fails" shouldFail server
+    , csTest' "payload size < bound too large for a C int succeeds" (shouldSucceed (2 ^ (40 :: Int))) server
     ]
   where
     -- The server always sends a 4-byte payload
@@ -754,9 +770,9 @@ testClientMaxReceiveMessageLengthChannelArg = do
       where
         conf = ClientConfig "localhost:50051" [MaxReceiveMessageLength n] Nothing Nothing
 
-    -- Expect success when the max recv payload size is set to 4 bytes, and we
-    -- are sent 4.
-    shouldSucceed = clientMax 4 $ checkReqRslt $ \NormalRequestResult{..} -> do
+    -- Expect success when the max recv payload size is at least 4 bytes, and
+    -- we are sent 4.
+    shouldSucceed n = clientMax n $ checkReqRslt $ \NormalRequestResult{..} -> do
       rspCode @?= StatusOk
       rspBody @?= pay
       details @?= ""
@@ -990,9 +1006,6 @@ interruptedStopServer body blockedAt release = do
         release
         timeout 10000000 (wait cancelling)
 
-    waitUntil :: IO Bool -> IO ()
-    waitUntil p = p >>= \done -> unless done (threadDelay 50000 >> waitUntil p)
-
 testStopServerInterrupted :: TestTree
 testStopServerInterrupted =
   testGroup
@@ -1091,8 +1104,103 @@ testForkServerDuringStop =
       forked <- forkServer s (readMVar gate)
       when forked (forkLoop s gate)
 
+testAuthCallbacksReleased :: TestTree
+testAuthCallbacksReleased =
+  testGroup
+    "Auth callbacks are released"
+    [ testCase "Client - metadata plugin" (released clientPlugin)
+    , testCase "Server - metadata processor" (released serverProcessor)
+    ]
+  where
+    released :: (GRPC -> IORef () -> IO ()) -> Assertion
+    released use = do
+      weak <- withGRPC $ \g -> do
+        ref <- newIORef ()
+        weak <- mkWeakIORef ref (pure ())
+        use g ref
+        pure weak
+      dead <- timeout 10000000 (waitUntil (performMajorGC >> isNothing <$> deRefWeak weak))
+      assertBool "the callback is still alive" (dead == Just ())
+
+    clientPlugin :: GRPC -> IORef () -> IO ()
+    clientPlugin g ref = withClient g conf nop
+      where
+        plugin _ = ClientMetadataCreateResult mempty StatusOk "" <$ readIORef ref
+        conf =
+          stdClientConf
+            { clientSSLConfig =
+                Just (ClientSSLConfig (Just "tests/ssl/localhost.crt") Nothing (Just plugin))
+            }
+
+    serverProcessor :: GRPC -> IORef () -> IO ()
+    serverProcessor g ref = withServer g conf nop
+      where
+        processor _ _ = AuthProcessorResult mempty mempty StatusOk "" <$ readIORef ref
+        conf =
+          defServerConf
+            { sslConfig =
+                Just
+                  ( ServerSSLConfig
+                      Nothing
+                      "tests/ssl/localhost.key"
+                      "tests/ssl/localhost.crt"
+                      SslDontRequestClientCertificate
+                      (Just processor)
+                  )
+            }
+
+testBatchRepeatedOp :: TestTree
+testBatchRepeatedOp =
+  clientOnlyTest "batch with a repeated op is rejected" $ \c -> do
+    r <- U.withClientCall c "/foo" 10 $ \cc ->
+      Right . void
+        <$> runOps
+          (unsafeCC cc)
+          (clientCQ c)
+          [OpSendCloseFromClient, OpSendCloseFromClient]
+    r @?= Right (Left (GRPCIOCallError CallErrorTooManyOperations))
+
+testBatchBuildFailure :: TestTree
+testBatchBuildFailure =
+  clientOnlyTest "batch that fails to build rethrows" $ \c -> do
+    r <- try $ U.withClientCall c "/foo" 10 $ \cc ->
+      void
+        <$> runOps
+          (unsafeCC cc)
+          (clientCQ c)
+          [ OpSendInitialMetadata [("key", B.replicate 64 120)]
+          , OpSendMessage (error "boom")
+          ]
+    case r of
+      Left (ErrorCall "boom") -> pure ()
+      _ -> assertFailure ("expected the build failure to be rethrown, got: " ++ show r)
+
+testLargePayload :: TestTree
+testLargePayload =
+  csTest "large request/response" client server (["/foo"], [], [], [])
+  where
+    request = B.pack (take (1024 * 1024) (cycle [0 .. 250]))
+    response = B.reverse request
+
+    client c = do
+      rm <- clientRegisterMethodNormal c "/foo"
+      clientRequest c rm 10 request mempty >>= do
+        checkReqRslt $ \NormalRequestResult{..} -> do
+          rspCode @?= StatusOk
+          assertBool "response body mismatch" (rspBody == response)
+
+    server s = do
+      let rm = head (normalMethods s)
+      r <- serverHandleNormalCall s rm mempty $ \c -> do
+        assertBool "request body mismatch" (payload c == request)
+        return (response, mempty, StatusOk, "")
+      r @?= Right ()
+
 --------------------------------------------------------------------------------
 -- Utilities and helpers
+
+waitUntil :: IO Bool -> IO ()
+waitUntil p = p >>= \done -> unless done (threadDelay 50000 >> waitUntil p)
 
 is :: (Eq a, Show a, MonadIO m) => m a -> a -> m ()
 is act x = act >>= liftIO . (@?= x)

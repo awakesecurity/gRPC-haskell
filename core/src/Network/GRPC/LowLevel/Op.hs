@@ -9,18 +9,21 @@ import Control.Monad
 import Control.Monad.Trans.Except
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
+import Data.List (nub)
 import Data.Maybe (catMaybes)
-import Foreign.C.Types (CInt)
-import Foreign.Marshal.Alloc (free, malloc)
-import Foreign.Ptr (Ptr, nullPtr)
-import Foreign.Storable (peek)
+import Foreign.Ptr (nullPtr)
+import GHC.Exts (toList)
 import Network.GRPC.LowLevel.CompletionQueue
 import Network.GRPC.LowLevel.GRPC
-import qualified Network.GRPC.Unsafe as C (Call, grpcCallCancel, reserved)
+import qualified Network.GRPC.Unsafe as C (
+  Call,
+  CallError (..),
+  grpcCallCancel,
+  reserved,
+ )
 import qualified Network.GRPC.Unsafe.ByteBuffer as C
 import qualified Network.GRPC.Unsafe.Metadata as C
 import qualified Network.GRPC.Unsafe.Op as C
-import Network.GRPC.Unsafe.Slice (Slice)
 import qualified Network.GRPC.Unsafe.Slice as C
 
 -- | Sum describing all possible send and receive operations that can be batched
@@ -37,102 +40,56 @@ data Op
   | OpRecvCloseOnServer
   deriving (Show)
 
--- | Container holding the pointers to the C and gRPC data needed to execute the
--- corresponding 'Op'. These are obviously unsafe, and should only be used with
--- 'withOpContexts'.
-data OpContext
-  = OpSendInitialMetadataContext C.MetadataKeyValPtr Int
-  | OpSendMessageContext (C.ByteBuffer, C.Slice)
-  | OpSendCloseFromClientContext
-  | OpSendStatusFromServerContext C.MetadataKeyValPtr Int C.StatusCode Slice
-  | OpRecvInitialMetadataContext (Ptr C.MetadataArray)
-  | OpRecvMessageContext (Ptr C.ByteBuffer)
-  | OpRecvStatusOnClientContext (Ptr C.MetadataArray) (Ptr C.StatusCode) Slice
-  | OpRecvCloseOnServerContext (Ptr CInt)
-  deriving (Show)
+opKind :: Op -> Int
+opKind OpSendInitialMetadata{} = 0
+opKind OpSendMessage{} = 1
+opKind OpSendCloseFromClient = 2
+opKind OpSendStatusFromServer{} = 3
+opKind OpRecvInitialMetadata = 4
+opKind OpRecvMessage = 5
+opKind OpRecvStatusOnClient = 6
+opKind OpRecvCloseOnServer = 7
 
--- | Length we pass to gRPC for receiving status details
--- when processing 'OpRecvStatusOnClient'. It appears that gRPC actually ignores
--- this length and reallocates a longer string if necessary.
-defaultStatusStringLen :: Int
-defaultStatusStringLen = 20
+hasRepeatedOp :: [Op] -> Bool
+hasRepeatedOp ops = length (nub kinds) /= length kinds
+  where
+    kinds = map opKind ops
 
--- | Allocates and initializes the 'Opcontext' corresponding to the given 'Op'.
-createOpContext :: Op -> IO OpContext
-createOpContext (OpSendInitialMetadata m) =
-  uncurry OpSendInitialMetadataContext <$> C.createMetadata m
-createOpContext (OpSendMessage bs) =
-  fmap OpSendMessageContext (C.createByteBuffer bs)
-createOpContext (OpSendCloseFromClient) = return OpSendCloseFromClientContext
-createOpContext (OpSendStatusFromServer m code (StatusDetails str)) =
-  uncurry OpSendStatusFromServerContext
-    <$> C.createMetadata m
-    <*> return code
-    <*> C.byteStringToSlice str
-createOpContext OpRecvInitialMetadata =
-  fmap OpRecvInitialMetadataContext C.metadataArrayCreate
-createOpContext OpRecvMessage =
-  fmap OpRecvMessageContext C.createReceivingByteBuffer
-createOpContext OpRecvStatusOnClient = do
-  pmetadata <- C.metadataArrayCreate
-  pstatus <- C.createStatusCodePtr
-  slice <- C.grpcSliceMalloc defaultStatusStringLen
-  return $ OpRecvStatusOnClientContext pmetadata pstatus slice
-createOpContext OpRecvCloseOnServer =
-  fmap OpRecvCloseOnServerContext $ malloc
+opMetadataCount :: Op -> Int
+opMetadataCount (OpSendInitialMetadata m) = length (toList m)
+opMetadataCount (OpSendStatusFromServer m _ _) = length (toList m)
+opMetadataCount _ = 0
 
--- | Mutates the given raw array of ops at the given index according to the
--- given 'OpContext'.
-setOpArray :: C.OpArray -> Int -> OpContext -> IO ()
-setOpArray arr i (OpSendInitialMetadataContext kvs l) =
-  C.opSendInitialMetadata arr i kvs l
-setOpArray arr i (OpSendMessageContext (bb, _)) =
-  C.opSendMessage arr i bb
-setOpArray arr i OpSendCloseFromClientContext =
-  C.opSendCloseClient arr i
-setOpArray arr i (OpSendStatusFromServerContext kvs l code details) =
-  C.opSendStatusServer arr i l kvs code details
-setOpArray arr i (OpRecvInitialMetadataContext pmetadata) =
-  C.opRecvInitialMetadata arr i pmetadata
-setOpArray arr i (OpRecvMessageContext pbb) =
-  C.opRecvMessage arr i pbb
-setOpArray arr i (OpRecvStatusOnClientContext pmetadata pstatus slice) =
-  C.opRecvStatusClient arr i pmetadata pstatus slice
-setOpArray arr i (OpRecvCloseOnServerContext pcancelled) = do
-  C.opRecvCloseServer arr i pcancelled
+setMetadata :: C.MetadataKeyValPtr -> MetadataMap -> IO ()
+setMetadata kvs m =
+  forM_ (zip [0 ..] (toList m)) $ \(i, (k, v)) -> C.setMetadataKeyVal k v kvs i
 
--- | Cleans up an 'OpContext'.
-freeOpContext :: OpContext -> IO ()
-freeOpContext (OpSendInitialMetadataContext m _) = C.metadataFree m
-freeOpContext (OpSendMessageContext (bb, s)) =
-  C.grpcByteBufferDestroy bb >> C.freeSlice s
-freeOpContext OpSendCloseFromClientContext = return ()
-freeOpContext (OpSendStatusFromServerContext metadata _ _ s) =
-  C.metadataFree metadata >> C.freeSlice s
-freeOpContext (OpRecvInitialMetadataContext metadata) =
-  C.metadataArrayDestroy metadata
-freeOpContext (OpRecvMessageContext pbb) =
-  C.destroyReceivingByteBuffer pbb
-freeOpContext (OpRecvStatusOnClientContext metadata pcode slice) = do
-  C.metadataArrayDestroy metadata
-  C.destroyStatusCodePtr pcode
-  C.freeSlice slice
-freeOpContext (OpRecvCloseOnServerContext pcancelled) =
-  grpcDebug ("freeOpContext: freeing pcancelled: " ++ show pcancelled)
-    >> free pcancelled
+addOp :: C.Batch -> Op -> IO ()
+addOp batch op@(OpSendInitialMetadata m) = do
+  kvs <- C.batchSendInitialMetadata batch (opMetadataCount op)
+  setMetadata kvs m
+addOp batch (OpSendMessage bs) =
+  C.batchSendMessage batch bs
+addOp batch OpSendCloseFromClient =
+  C.batchSendCloseFromClient batch
+addOp batch op@(OpSendStatusFromServer m code (StatusDetails str)) = do
+  kvs <- C.batchSendStatusFromServer batch (opMetadataCount op) code str
+  setMetadata kvs m
+addOp batch OpRecvInitialMetadata =
+  C.batchRecvInitialMetadata batch
+addOp batch OpRecvMessage =
+  C.batchRecvMessage batch
+addOp batch OpRecvStatusOnClient =
+  C.batchRecvStatusOnClient batch
+addOp batch OpRecvCloseOnServer =
+  C.batchRecvCloseOnServer batch
 
-createOpArrayAndCtxts :: [Op] -> IO (C.OpArray, [OpContext])
-createOpArrayAndCtxts ops = do
-  ctxts <- mapM createOpContext ops
-  let l = length ops
-  arr <- C.opArrayCreate l
-  sequence_ $ zipWith (setOpArray arr) [0 .. l - 1] ctxts
-  pure (arr, ctxts)
-
-destroyOpArrayAndCtxts :: (C.OpArray, [OpContext]) -> IO ()
-destroyOpArrayAndCtxts (arr, ctxts) = do
-  C.opArrayDestroy arr (length ctxts)
-  mapM_ freeOpContext ctxts
+createBatch :: [Op] -> IO C.Batch
+createBatch ops =
+  bracketOnError
+    (C.batchCreate (sum (map opMetadataCount ops)))
+    C.batchDestroy
+    (\batch -> batch <$ mapM_ (addOp batch) ops)
 
 -- | Container holding GC-managed results for 'Op's which receive data.
 data OpRecvResult
@@ -146,42 +103,23 @@ data OpRecvResult
     OpRecvCloseOnServerResult Bool
   deriving (Show)
 
--- | For the given 'OpContext', if the 'Op' receives data, copies the data out
--- of the 'OpContext' and into GC-managed Haskell types. After this, it is safe
--- to destroy the 'OpContext'.
-resultFromOpContext :: OpContext -> IO (Maybe OpRecvResult)
-resultFromOpContext (OpRecvInitialMetadataContext pmetadata) = do
-  grpcDebug "resultFromOpContext: OpRecvInitialMetadataContext"
-  metadata <- peek pmetadata
-  metadataMap <- C.getAllMetadataArray metadata
-  return $ Just $ OpRecvInitialMetadataResult metadataMap
-resultFromOpContext (OpRecvMessageContext pbb) = do
-  grpcDebug "resultFromOpContext: OpRecvMessageContext"
-  bb@(C.ByteBuffer bbptr) <- peek pbb
+opResult :: C.Batch -> Op -> IO (Maybe OpRecvResult)
+opResult batch OpRecvInitialMetadata = do
+  metadata <- C.getAllMetadataArray =<< C.batchGetRecvInitialMetadata batch
+  return $ Just $ OpRecvInitialMetadataResult metadata
+opResult batch OpRecvMessage = do
+  bb@(C.ByteBuffer bbptr) <- C.batchGetRecvMessage batch
   if bbptr == nullPtr
-    then do
-      grpcDebug "resultFromOpContext: WARNING: got empty message."
-      return $ Just $ OpRecvMessageResult Nothing
-    else do
-      bs <- C.copyByteBufferToByteString bb
-      grpcDebug $ "resultFromOpContext: bb copied: " ++ show bs
-      return $ Just $ OpRecvMessageResult (Just bs)
-resultFromOpContext (OpRecvStatusOnClientContext pmetadata pcode pstr) = do
-  grpcDebug "resultFromOpContext: OpRecvStatusOnClientContext"
-  metadata <- peek pmetadata
-  metadataMap <- C.getAllMetadataArray metadata
-  code <- C.derefStatusCodePtr pcode
-  statusInfo <- C.sliceToByteString pstr
-  return $ Just $ OpRecvStatusOnClientResult metadataMap code statusInfo
-resultFromOpContext (OpRecvCloseOnServerContext pcancelled) = do
-  grpcDebug "resultFromOpContext: OpRecvCloseOnServerContext"
-  cancelled <-
-    fmap
-      (\x -> if x > 0 then True else False)
-      (peek pcancelled)
-  return $ Just $ OpRecvCloseOnServerResult cancelled
-resultFromOpContext _ = do
-  grpcDebug "resultFromOpContext: saw non-result op type."
+    then return $ Just $ OpRecvMessageResult Nothing
+    else Just . OpRecvMessageResult . Just <$> C.copyByteBufferToByteString bb
+opResult batch OpRecvStatusOnClient = do
+  metadata <- C.getAllMetadataArray =<< C.batchGetRecvTrailingMetadata batch
+  code <- C.batchGetRecvStatus batch
+  details <- C.sliceToByteString =<< C.batchGetRecvStatusDetails batch
+  return $ Just $ OpRecvStatusOnClientResult metadata code details
+opResult batch OpRecvCloseOnServer =
+  Just . OpRecvCloseOnServerResult <$> C.batchGetRecvCancelled batch
+opResult _ _ =
   return Nothing
 
 -- | For a given call, run the given 'Op's on the given completion queue with
@@ -213,23 +151,26 @@ runOps ::
   -- | The list of 'Op's to execute.
   [Op] ->
   IO (Either GRPCIOError [OpRecvResult])
-runOps call cq ops =
-  -- gRPC may write to the op contexts' buffers until the batch completes, so
-  -- they must not be freed before then. 'runCompletion' frees them once the
-  -- batch's event has arrived, even if this thread is interrupted while
-  -- waiting. In that case the call is cancelled, so that the event arrives
-  -- promptly.
-  runCompletion
-    cq
-    (createOpArrayAndCtxts ops)
-    destroyOpArrayAndCtxts
-    (\_ _ -> pure ())
-    ( \(opArray, contexts) tag -> do
-        grpcDebug ("runOps: allocated op contexts: " ++ show contexts)
-        startBatch call opArray (length ops) tag
-    )
-    (\(_, contexts) -> catMaybes <$> mapM resultFromOpContext contexts)
-    `onException` C.grpcCallCancel call C.reserved
+runOps call cq ops
+  | hasRepeatedOp ops =
+      pure (Left (GRPCIOCallError C.CallErrorTooManyOperations))
+  | otherwise =
+      -- gRPC may write to the batch's buffers until the batch completes, so
+      -- they must not be freed before then. 'runCompletion' frees them once the
+      -- batch's event has arrived, even if this thread is interrupted while
+      -- waiting. In that case the call is cancelled, so that the event arrives
+      -- promptly.
+      runCompletion
+        cq
+        (createBatch ops)
+        C.batchDestroy
+        (\_ _ -> pure ())
+        ( \batch tag -> do
+            grpcDebug ("runOps: allocated batch: " ++ show batch)
+            startBatch call batch tag
+        )
+        (\batch -> catMaybes <$> mapM (opResult batch) ops)
+        `onException` C.grpcCallCancel call C.reserved
 
 runOps' ::
   C.Call ->

@@ -14,11 +14,11 @@
 -- `Network.GRPC.LowLevel.Call.Unregistered`.
 module Network.GRPC.LowLevel.Call where
 
-import Control.Exception (bracket)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 (pack)
 import Data.List (intersperse)
 import Data.String (IsString)
+import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
 import Network.GRPC.LowLevel.CompletionQueue.Internal
@@ -167,7 +167,7 @@ payloadHandling BiDiStreaming = C.SrmPayloadNone
 
 serverCallIsExpired :: ServerCall a -> IO Bool
 serverCallIsExpired sc = do
-  C.CTimeSpec currTime <- bracket (C.gprNow C.GprClockMonotonic) C.timespecDestroy peek
+  C.CTimeSpec currTime <- alloca $ \p -> C.gprNow C.GprClockMonotonic p >> peek p
   return $ currTime > (callDeadline sc)
 
 debugClientCall :: ClientCall -> IO ()
