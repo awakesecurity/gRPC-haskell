@@ -44,8 +44,15 @@ instance Storable MetadataArray where
 
 -- Note: I'm pretty sure we must call out to C to allocate these
 -- because they are nested structs.
+{#fun unsafe metadata_alloc as metadataAlloc_ {`Int'} -> `MetadataKeyValPtr'#}
+
 -- | Allocates space for exactly n metadata key/value pairs.
-{#fun unsafe metadata_alloc as ^ {`Int'} -> `MetadataKeyValPtr'#}
+metadataAlloc :: Int -> IO MetadataKeyValPtr
+metadataAlloc n = do
+  kvs@(MetadataKeyValPtr p) <- metadataAlloc_ n
+  when (n > 0 && p == nullPtr) $
+    ioError (userError "metadataAlloc: out of memory")
+  pure kvs
 
 {#fun unsafe metadata_free as ^ {`MetadataKeyValPtr', `Int'} -> `()'#}
 

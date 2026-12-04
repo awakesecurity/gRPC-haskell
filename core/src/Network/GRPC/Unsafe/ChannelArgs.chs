@@ -6,6 +6,7 @@ import           Control.Exception
 import           Control.Monad
 import           Foreign.C.Types (CInt)
 import           Foreign.Marshal.Alloc (malloc, free)
+import           Foreign.Ptr (nullPtr)
 import           Foreign.Storable
 import           Numeric.Natural
 
@@ -41,7 +42,14 @@ instance Storable ChannelArgs where
     {#set grpc_channel_args.num_args#} p $ fromIntegral channelArgsN
     {#set grpc_channel_args.args#} p channelArgsArray
 
-{#fun create_arg_array as ^ {`Int'} -> `GrpcArg'#}
+{#fun create_arg_array as createArgArray_ {`Int'} -> `GrpcArg'#}
+
+createArgArray :: Int -> IO GrpcArg
+createArgArray n = do
+  array <- createArgArray_ n
+  when (n > 0 && array == nullPtr) $
+    ioError (userError "createArgArray: out of memory")
+  pure array
 
 -- | Supported arguments for a channel. More cases will be added as we figure
 -- out what they are.
