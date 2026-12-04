@@ -123,6 +123,7 @@ lowLevelTests =
     , testAuthCallbacksReleased
     , testBatchRepeatedOp
     , testBatchBuildFailure
+    , testLongMetadata
     , testLargePayload
     ]
 
@@ -333,7 +334,12 @@ testAuthMetadataTransfer =
       newProps <- getAuthProperties authCtx
       let addedProp = find ((== "foo1") . authPropName) newProps
       addedProp @?= Just (AuthProperty "foo1" "bar1")
-      return $ ClientMetadataCreateResult [("foo", "bar")] StatusOk ""
+      return $ ClientMetadataCreateResult authMD StatusOk ""
+    authMD :: MetadataMap
+    authMD =
+      [ ("foo", "bar")
+      , ("x-auth-metadata-over-23-bytes", B.replicate 64 120)
+      ]
     clientConf =
       stdClientConf
         { clientSSLConfig =
@@ -353,7 +359,7 @@ testAuthMetadataTransfer =
 
     serverProcessor :: Maybe ProcessMeta
     serverProcessor = Just $ \authCtx m -> do
-      let expected = fromList [("foo", "bar")]
+      let expected = authMD
 
       props <- getAuthProperties authCtx
       let clientProp = find ((== "foo1") . authPropName) props
@@ -1174,6 +1180,35 @@ testBatchBuildFailure =
     case r of
       Left (ErrorCall "boom") -> pure ()
       _ -> assertFailure ("expected the build failure to be rethrown, got: " ++ show r)
+
+testLongMetadata :: TestTree
+testLongMetadata =
+  csTest "heap-sized metadata round trip" client server (["/foo"], [], [], [])
+  where
+    rounds = 200
+
+    longMD :: ByteString -> MetadataMap
+    longMD key = [(key, B.replicate 64 120)]
+
+    clientMD = longMD "x-client-metadata-over-23-bytes"
+    serverMD = longMD "x-server-metadata-over-23-bytes"
+
+    client c = do
+      rm <- clientRegisterMethodNormal c "/foo"
+      replicateM_ rounds $
+        clientRequest c rm 10 "Hello!" clientMD >>= do
+          checkReqRslt $ \NormalRequestResult{..} -> do
+            rspCode @?= StatusOk
+            checkMD "initial metadata mismatch" serverMD initMD
+            checkMD "trailing metadata mismatch" serverMD trailMD
+
+    server s = do
+      let rm = head (normalMethods s)
+      replicateM_ rounds $ do
+        r <- serverHandleNormalCall s rm serverMD $ \c -> do
+          checkMD "request metadata mismatch" clientMD (metadata c)
+          return ("reply test", serverMD, StatusOk, "")
+        r @?= Right ()
 
 testLargePayload :: TestTree
 testLargePayload =
