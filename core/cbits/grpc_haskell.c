@@ -5,6 +5,7 @@
 #include <grpc/impl/codegen/grpc_types.h>
 #include <grpc/impl/codegen/compression_types.h>
 #include <grpc/slice.h>
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -129,21 +130,28 @@ struct grpc_haskell_batch {
   grpc_slice recv_status_details;
   int recv_cancelled;
   size_t metadata_used;
+  size_t metadata_capacity;
   grpc_metadata metadata[];
 };
 
 grpc_haskell_batch* batch_create(size_t n_metadata){
-  return calloc(1, sizeof(grpc_haskell_batch)
-                     + n_metadata * sizeof(grpc_metadata));
+  grpc_haskell_batch *b = calloc(1, sizeof(grpc_haskell_batch)
+                                      + n_metadata * sizeof(grpc_metadata));
+  if (b != NULL) {
+    b->metadata_capacity = n_metadata;
+  }
+  return b;
 }
 
 static grpc_op* batch_add_op(grpc_haskell_batch* b, grpc_op_type type){
+  assert(b->nops < GRPC_HASKELL_BATCH_MAX_OPS);
   grpc_op *op = &b->ops[b->nops++];
   op->op = type;
   return op;
 }
 
 static grpc_metadata* batch_reserve_metadata(grpc_haskell_batch* b, size_t n){
+  assert(n <= b->metadata_capacity - b->metadata_used);
   grpc_metadata *m = b->metadata + b->metadata_used;
   b->metadata_used += n;
   return m;
