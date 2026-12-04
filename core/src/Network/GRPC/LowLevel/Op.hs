@@ -1,5 +1,4 @@
 {-# LANGUAGE LambdaCase #-}
-{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE ViewPatterns #-}
 
 module Network.GRPC.LowLevel.Op where
@@ -11,9 +10,9 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.List (nub)
 import Data.Maybe (catMaybes)
-import Foreign.Ptr (nullPtr)
 import GHC.Exts (toList)
 import Network.GRPC.LowLevel.CompletionQueue
+import Network.GRPC.LowLevel.Call (readBuffer)
 import Network.GRPC.LowLevel.GRPC
 import qualified Network.GRPC.Unsafe as C (
   Call,
@@ -21,7 +20,6 @@ import qualified Network.GRPC.Unsafe as C (
   grpcCallCancel,
   reserved,
  )
-import qualified Network.GRPC.Unsafe.ByteBuffer as C
 import qualified Network.GRPC.Unsafe.Metadata as C
 import qualified Network.GRPC.Unsafe.Op as C
 import qualified Network.GRPC.Unsafe.Slice as C
@@ -60,21 +58,17 @@ opMetadataCount (OpSendInitialMetadata m) = length (toList m)
 opMetadataCount (OpSendStatusFromServer m _ _) = length (toList m)
 opMetadataCount _ = 0
 
-setMetadata :: C.MetadataKeyValPtr -> MetadataMap -> IO ()
-setMetadata kvs m =
-  forM_ (zip [0 ..] (toList m)) $ \(i, (k, v)) -> C.setMetadataKeyVal k v kvs i
-
 addOp :: C.Batch -> Op -> IO ()
 addOp batch op@(OpSendInitialMetadata m) = do
   kvs <- C.batchSendInitialMetadata batch (opMetadataCount op)
-  setMetadata kvs m
+  C.setMetadata kvs m
 addOp batch (OpSendMessage bs) =
   C.batchSendMessage batch bs
 addOp batch OpSendCloseFromClient =
   C.batchSendCloseFromClient batch
 addOp batch op@(OpSendStatusFromServer m code (StatusDetails str)) = do
-  kvs <- C.batchSendStatusFromServer batch (opMetadataCount op) code str
-  setMetadata kvs m
+  kvs <- C.unsafeBatchSendStatusFromServer batch (opMetadataCount op) code str
+  C.setMetadata kvs m
 addOp batch OpRecvInitialMetadata =
   C.batchRecvInitialMetadata batch
 addOp batch OpRecvMessage =
@@ -107,11 +101,9 @@ opResult :: C.Batch -> Op -> IO (Maybe OpRecvResult)
 opResult batch OpRecvInitialMetadata = do
   metadata <- C.getAllMetadataArray =<< C.batchGetRecvInitialMetadata batch
   return $ Just $ OpRecvInitialMetadataResult metadata
-opResult batch OpRecvMessage = do
-  bb@(C.ByteBuffer bbptr) <- C.batchGetRecvMessage batch
-  if bbptr == nullPtr
-    then return $ Just $ OpRecvMessageResult Nothing
-    else Just . OpRecvMessageResult . Just <$> C.copyByteBufferToByteString bb
+opResult batch OpRecvMessage =
+  Just . OpRecvMessageResult
+    <$> readBuffer (C.batchRecvMessageLength batch) (C.batchRecvMessageCopy batch)
 opResult batch OpRecvStatusOnClient = do
   metadata <- C.getAllMetadataArray =<< C.batchGetRecvTrailingMetadata batch
   code <- C.batchGetRecvStatus batch
@@ -203,9 +195,6 @@ type RecvSingle a =
   CompletionQueue ->
   ExceptT GRPCIOError IO a
 
-pattern RecvMsgRslt :: Maybe ByteString -> Either a [OpRecvResult]
-pattern RecvMsgRslt mmsg <- Right [OpRecvMessageResult mmsg]
-
 sendSingle :: SendSingle Op
 sendSingle c cq op = void (runOps' c cq [op])
 
@@ -215,12 +204,6 @@ sendInitialMetadata c cq = sendSingle c cq . OpSendInitialMetadata
 sendStatusFromServer :: SendSingle (MetadataMap, C.StatusCode, StatusDetails)
 sendStatusFromServer c cq (md, st, ds) =
   sendSingle c cq (OpSendStatusFromServer md st ds)
-
-recvInitialMessage :: RecvSingle ByteString
-recvInitialMessage c cq =
-  ExceptT (streamRecvPrim c cq) >>= \case
-    Nothing -> throwE (GRPCIOInternalUnexpectedRecv "recvInitialMessage: no message.")
-    Just bs -> return bs
 
 recvInitialMetadata :: RecvSingle MetadataMap
 recvInitialMetadata c cq =
@@ -250,22 +233,19 @@ type StreamRecv a = IO (Either GRPCIOError (Maybe a))
 streamRecvPrim :: C.Call -> CompletionQueue -> StreamRecv ByteString
 streamRecvPrim c cq = f <$> runOps c cq [OpRecvMessage]
   where
-    f (RecvMsgRslt mmsg) = Right mmsg
-    f Right{} = Left (GRPCIOInternalUnexpectedRecv "streamRecvPrim")
+    f (Right [OpRecvMessageResult mmsg]) = Right mmsg
+    f (Right _) = Left (GRPCIOInternalUnexpectedRecv "streamRecvPrim")
     f (Left e) = Left e
 
 type StreamSend a = a -> IO (Either GRPCIOError ())
 streamSendPrim :: C.Call -> CompletionQueue -> StreamSend ByteString
-streamSendPrim c cq bs = f <$> runOps c cq [OpSendMessage bs]
-  where
-    f (Right []) = Right ()
-    f Right{} = Left (GRPCIOInternalUnexpectedRecv "streamSendPrim")
-    f (Left e) = Left e
+streamSendPrim c cq bs = expectNoResults "streamSendPrim" <$> runOps c cq [OpSendMessage bs]
 
 type WritesDone = IO (Either GRPCIOError ())
 writesDonePrim :: C.Call -> CompletionQueue -> WritesDone
-writesDonePrim c cq = f <$> runOps c cq [OpSendCloseFromClient]
-  where
-    f (Right []) = Right ()
-    f Right{} = Left (GRPCIOInternalUnexpectedRecv "writesDonePrim")
-    f (Left e) = Left e
+writesDonePrim c cq = expectNoResults "writesDonePrim" <$> runOps c cq [OpSendCloseFromClient]
+
+expectNoResults :: String -> Either GRPCIOError [OpRecvResult] -> Either GRPCIOError ()
+expectNoResults _ (Right []) = Right ()
+expectNoResults name (Right _) = Left (GRPCIOInternalUnexpectedRecv name)
+expectNoResults _ (Left e) = Left e

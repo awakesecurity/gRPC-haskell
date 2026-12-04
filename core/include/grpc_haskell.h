@@ -6,7 +6,6 @@
 #include <grpc/impl/codegen/slice.h>
 #include <grpc/support/time.h>
 #include <grpc/byte_buffer.h>
-#include <grpc/byte_buffer_reader.h>
 
 // Some imports have been moved to credentials.h in grpc 1.64
 // See: https://github.com/grpc/grpc/pull/36216
@@ -31,13 +30,9 @@ size_t grpc_slice_length_(grpc_slice *slice);
 
 uint8_t *grpc_slice_start_(grpc_slice *slice);
 
-size_t byte_buffer_reader_length(grpc_byte_buffer_reader *reader);
-
-void byte_buffer_reader_copy(grpc_byte_buffer_reader *reader, char *dest);
-
 void gpr_now_(gpr_clock_type t, gpr_timespec *out);
 
-int32_t gpr_time_to_millis_(gpr_timespec* t);
+int64_t gpr_time_to_millis_(gpr_timespec* t);
 
 void seconds_to_deadline(int64_t seconds, gpr_timespec *out);
 
@@ -47,8 +42,14 @@ grpc_metadata* metadata_alloc(size_t n);
 
 void metadata_free(grpc_metadata* m, size_t n);
 
-void set_metadata_key_val(char *key, char *val, size_t val_len,
-                          grpc_metadata *arr, size_t i);
+void set_metadata_key_val(
+  char *key,
+  size_t key_len,
+  char *val,
+  size_t val_len,
+  grpc_metadata *arr,
+  size_t i
+);
 
 grpc_slice* get_metadata_key(grpc_metadata *arr, size_t i);
 
@@ -80,7 +81,9 @@ void batch_recv_close_on_server(grpc_haskell_batch* b);
 
 grpc_metadata_array* batch_get_recv_initial_metadata(grpc_haskell_batch* b);
 
-grpc_byte_buffer* batch_get_recv_message(grpc_haskell_batch* b);
+long batch_recv_message_length(grpc_haskell_batch* b);
+
+int batch_recv_message_copy(grpc_haskell_batch* b, char *dest);
 
 grpc_metadata_array* batch_get_recv_trailing_metadata(grpc_haskell_batch* b);
 
@@ -105,6 +108,10 @@ gpr_timespec* request_call_get_deadline(grpc_haskell_request_call* rc);
 grpc_metadata_array* request_call_get_metadata(grpc_haskell_request_call* rc);
 
 grpc_byte_buffer** request_call_get_payload(grpc_haskell_request_call* rc);
+
+long request_call_payload_length(grpc_haskell_request_call* rc);
+
+int request_call_payload_copy(grpc_haskell_request_call* rc, char *dest);
 
 grpc_call_details* request_call_get_details(grpc_haskell_request_call* rc);
 
@@ -139,15 +146,11 @@ enum supported_arg_key {
   max_metadata_size_key,
 };
 
-grpc_arg* create_arg_array(size_t n);
-
 void create_string_arg(grpc_arg* args, size_t i,
                        enum supported_arg_key key, char* value);
 
 void create_int_arg(grpc_arg* args, size_t i,
                     enum supported_arg_key key, int value);
-
-void destroy_arg_array(grpc_arg* args, size_t n);
 
 void grpc_auth_context_property_iterator_(
   const grpc_auth_context* ctx, grpc_auth_property_iterator* out);

@@ -2,11 +2,11 @@
 
 module Network.GRPC.Unsafe.ChannelArgs where
 
-import           Control.Exception
 import           Control.Monad
+import           Foreign.C.String (CString, withCString)
 import           Foreign.C.Types (CInt)
-import           Foreign.Marshal.Alloc (malloc, free)
-import           Foreign.Ptr (nullPtr)
+import           Foreign.Marshal.Alloc (alloca, allocaBytes)
+import           Foreign.Marshal.Utils (withMany)
 import           Foreign.Storable
 import           Numeric.Natural
 
@@ -42,15 +42,6 @@ instance Storable ChannelArgs where
     {#set grpc_channel_args.num_args#} p $ fromIntegral channelArgsN
     {#set grpc_channel_args.args#} p channelArgsArray
 
-{#fun create_arg_array as createArgArray_ {`Int'} -> `GrpcArg'#}
-
-createArgArray :: Int -> IO GrpcArg
-createArgArray n = do
-  array <- createArgArray_ n
-  when (n > 0 && array == nullPtr) $
-    ioError (userError "createArgArray: out of memory")
-  pure array
-
 -- | Supported arguments for a channel. More cases will be added as we figure
 -- out what they are.
 data Arg = CompressionAlgArg CompressionAlgorithm
@@ -61,42 +52,42 @@ data Arg = CompressionAlgArg CompressionAlgorithm
          | MaxMetadataSize Natural
   deriving (Show, Eq)
 
-{#fun create_string_arg as ^ {`GrpcArg', `Int', `ArgKey', `String'} -> `()'#}
+{#fun create_string_arg as ^ {`GrpcArg', `Int', `ArgKey', `CString'} -> `()'#}
 
 {#fun create_int_arg as ^ {`GrpcArg', `Int', `ArgKey', `Int'} -> `()'#}
 
-{#fun destroy_arg_array as ^ {`GrpcArg', `Int'} -> `()'#}
+data Value
+  = IntValue Int
+  | StringValue CString
 
-createArg :: GrpcArg -> Arg -> Int -> IO ()
-createArg array (CompressionAlgArg alg) i =
-  createIntArg array i CompressionAlgorithmKey (fromEnum alg)
-createArg array (CompressionLevelArg lvl) i =
-  createIntArg array i CompressionLevelKey (fromEnum lvl)
-createArg array (UserAgentPrefix prefix) i =
-  createStringArg array i UserAgentPrefixKey prefix
-createArg array (UserAgentSuffix suffix) i =
-  createStringArg array i UserAgentSuffixKey suffix
-createArg array (MaxReceiveMessageLength n) i =
-  createIntArg array i MaxReceiveMessageLengthKey $
-    fromIntegral (min n (fromIntegral (maxBound :: CInt)))
-createArg array (MaxMetadataSize n) i =
-  createIntArg array i MaxMetadataSizeKey $
-    fromIntegral (min n (fromIntegral (maxBound :: CInt)))
+data PreparedArg = PreparedArg
+  { argKey :: ArgKey
+  , argVal :: Value
+  }
 
-createChannelArgs :: [Arg] -> IO GrpcChannelArgs
-createChannelArgs args = do
-  let l = length args
-  array <- createArgArray l
-  forM_ (zip [0..l] args) $ \(i, arg) -> createArg array arg i
-  ptr <- malloc
-  poke ptr $ ChannelArgs l array
-  return ptr
+prepareArg :: Arg -> (PreparedArg -> IO r) -> IO r
+prepareArg (CompressionAlgArg alg) k =
+  k (PreparedArg CompressionAlgorithmKey (IntValue (fromEnum alg)))
+prepareArg (CompressionLevelArg lvl) k =
+  k (PreparedArg CompressionLevelKey (IntValue (fromEnum lvl)))
+prepareArg (UserAgentPrefix prefix) k =
+  withCString prefix (k . PreparedArg UserAgentPrefixKey . StringValue)
+prepareArg (UserAgentSuffix suffix) k =
+  withCString suffix (k . PreparedArg UserAgentSuffixKey . StringValue)
+prepareArg (MaxReceiveMessageLength n) k =
+  k (PreparedArg MaxReceiveMessageLengthKey (IntValue (fromIntegral (min n (fromIntegral (maxBound :: CInt))))))
+prepareArg (MaxMetadataSize n) k =
+  k (PreparedArg MaxMetadataSizeKey (IntValue (fromIntegral (min n (fromIntegral (maxBound :: CInt))))))
 
-destroyChannelArgs :: GrpcChannelArgs -> IO ()
-destroyChannelArgs ptr =
-  do ChannelArgs{..} <- peek ptr
-     free ptr
-     destroyArgArray channelArgsArray channelArgsN
+fillArg :: GrpcArg -> Int -> PreparedArg -> IO ()
+fillArg array i (PreparedArg key (IntValue v)) = createIntArg array i key v
+fillArg array i (PreparedArg key (StringValue s)) = createStringArg array i key s
 
 withChannelArgs :: [Arg] -> (GrpcChannelArgs -> IO a) -> IO a
-withChannelArgs args f = bracket (createChannelArgs args) destroyChannelArgs f
+withChannelArgs args f =
+  withMany prepareArg args $ \prepared ->
+    allocaBytes (length prepared * {#sizeof grpc_arg#}) $ \array ->
+      alloca $ \ptr -> do
+        forM_ (zip [0 ..] prepared) $ \(i, arg) -> fillArg array i arg
+        poke ptr (ChannelArgs (length prepared) array)
+        f ptr

@@ -45,7 +45,6 @@ debugServerCall = const $ return ()
 
 destroyServerCall :: ServerCall -> IO ()
 destroyServerCall call@ServerCall{..} = do
-  grpcDebug "destroyServerCall(U): entered."
   debugServerCall call
   grpcDebug $ "Destroying server-side call object: " ++ show unsafeSC
   C.grpcCallUnref unsafeSC

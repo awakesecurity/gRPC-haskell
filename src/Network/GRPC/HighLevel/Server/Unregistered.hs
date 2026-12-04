@@ -6,7 +6,6 @@
 
 module Network.GRPC.HighLevel.Server.Unregistered where
 
-import Control.Arrow
 import Control.Concurrent.MVar (
   newEmptyMVar,
   putMVar,
@@ -52,7 +51,7 @@ dispatchLoop s logger md hN hC hS hB =
     unaryHandler :: (Message a, Message b) => U.ServerCall -> ServerHandler a b -> IO ()
     unaryHandler sc h =
       handleError $
-        U.serverHandleNormalCall' s sc md $ \_sc' bs ->
+        U.serverHandleNormalCall' sc md $ \_sc' bs ->
           convertServerHandler h (const bs <$> U.convertCall sc)
 
     csHandler :: (Message a, Message b) => U.ServerCall -> ServerReaderHandler a b -> IO ()
@@ -65,13 +64,13 @@ dispatchLoop s logger md hN hC hS hB =
     bdHandler sc = handleError . U.serverRW s sc md . convertServerRWHandler
 
     unknownHandler :: U.ServerCall -> IO ()
-    unknownHandler sc = void $ U.serverHandleNormalCall' s sc md $ \_ _ ->
+    unknownHandler sc = void $ U.serverHandleNormalCall' sc md $ \_ _ ->
       return (mempty, mempty, StatusNotFound, StatusDetails "unknown method")
 
-    handleError :: IO a -> IO ()
-    handleError = (handleCallError logger . left herr =<<) . CE.try
+    handleError :: IO (Either GRPCIOError a) -> IO ()
+    handleError act = CE.try act >>= handleCallError logger . either herr id
       where
-        herr (e :: CE.SomeException) = GRPCIOHandlerException (show e)
+        herr (e :: CE.SomeException) = Left (GRPCIOHandlerException (show e))
 
 serverLoop :: ServerOptions -> IO ()
 serverLoop ServerOptions{..} =

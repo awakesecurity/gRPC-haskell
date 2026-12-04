@@ -50,25 +50,39 @@ uint8_t *grpc_slice_start_(grpc_slice *slice){
   return GRPC_SLICE_START_PTR(*slice);
 }
 
-size_t byte_buffer_reader_length(grpc_byte_buffer_reader *reader){
-  return grpc_byte_buffer_length(reader->buffer_out);
+static long byte_buffer_length(grpc_byte_buffer *bb) {
+  if (bb == NULL) {
+    return -1;
+  } else {
+    return (long)grpc_byte_buffer_length(bb);
+  }
 }
 
-void byte_buffer_reader_copy(grpc_byte_buffer_reader *reader, char *dest){
+static int byte_buffer_copy(grpc_byte_buffer *bb, char *dest) {
+  grpc_byte_buffer_reader reader;
   grpc_slice slice;
-  while(grpc_byte_buffer_reader_next(reader, &slice)){
+
+  if (bb == NULL || !grpc_byte_buffer_reader_init(&reader, bb)) {
+    return 0;
+  }
+
+  while(grpc_byte_buffer_reader_next(&reader, &slice)){
     size_t len = GRPC_SLICE_LENGTH(slice);
     memcpy(dest, GRPC_SLICE_START_PTR(slice), len);
     dest += len;
     grpc_slice_unref(slice);
   }
+
+  grpc_byte_buffer_reader_destroy(&reader);
+
+  return 1;
 }
 
 void gpr_now_(gpr_clock_type t, gpr_timespec *out){
   *out = gpr_now(t);
 }
 
-int32_t gpr_time_to_millis_(gpr_timespec* t){
+int64_t gpr_time_to_millis_(gpr_timespec* t){
   return gpr_time_to_millis(*t);
 }
 
@@ -99,11 +113,30 @@ void metadata_free(grpc_metadata* m, size_t n){
   grpc_haskell_free("metadata_free", m);
 }
 
-void set_metadata_key_val(char *key, char *val, size_t val_len,
-                          grpc_metadata *arr, size_t i){
+void set_metadata_key_val(
+  char *key,
+  size_t key_len,
+  char *val,
+  size_t val_len,
+  grpc_metadata *arr,
+  size_t i
+) {
   grpc_metadata *p = arr + i;
-  p->key = grpc_slice_from_copied_string(key);
-  p->value = grpc_slice_from_copied_buffer(val,val_len);
+
+  grpc_slice_unref(p->key);
+  grpc_slice_unref(p->value);
+
+  if (key_len == 0) {
+    p->key = grpc_empty_slice();
+  } else {
+    p->key = grpc_slice_from_copied_buffer(key, key_len);
+  }
+
+  if (val_len == 0) {
+    p->value = grpc_empty_slice();
+  } else {
+    p->value = grpc_slice_from_copied_buffer(val, val_len);
+  }
 }
 
 grpc_slice* get_metadata_key(grpc_metadata *arr, size_t i){
@@ -164,11 +197,19 @@ grpc_metadata* batch_send_initial_metadata(grpc_haskell_batch* b, size_t n){
   return op->data.send_initial_metadata.metadata;
 }
 
-void batch_send_message(grpc_haskell_batch* b, const char *data, size_t len){
+void batch_send_message(grpc_haskell_batch* b, const char *data, size_t len) {
   grpc_op *op = batch_add_op(b, GRPC_OP_SEND_MESSAGE);
-  grpc_slice slice = grpc_slice_from_copied_buffer(data, len);
+  grpc_slice slice;
+
+  if (len == 0) {
+    slice = grpc_empty_slice();
+  } else {
+    slice = grpc_slice_from_copied_buffer(data, len);
+  }
+
   b->send_message = grpc_raw_byte_buffer_create(&slice, 1);
   grpc_slice_unref(slice);
+
   op->data.send_message.send_message = b->send_message;
 }
 
@@ -180,7 +221,11 @@ grpc_metadata* batch_send_status_from_server(grpc_haskell_batch* b, size_t n,
                                              grpc_status_code status,
                                              const char *details, size_t len){
   grpc_op *op = batch_add_op(b, GRPC_OP_SEND_STATUS_FROM_SERVER);
-  b->send_status_details = grpc_slice_from_copied_buffer(details, len);
+  if (len == 0) {
+    b->send_status_details = grpc_empty_slice();
+  } else {
+    b->send_status_details = grpc_slice_from_copied_buffer(details, len);
+  }
   op->data.send_status_from_server.trailing_metadata_count = n;
   op->data.send_status_from_server.trailing_metadata =
     batch_reserve_metadata(b, n);
@@ -220,8 +265,12 @@ grpc_metadata_array* batch_get_recv_initial_metadata(grpc_haskell_batch* b){
   return &b->recv_initial_metadata;
 }
 
-grpc_byte_buffer* batch_get_recv_message(grpc_haskell_batch* b){
-  return b->recv_message;
+long batch_recv_message_length(grpc_haskell_batch* b){
+  return byte_buffer_length(b->recv_message);
+}
+
+int batch_recv_message_copy(grpc_haskell_batch* b, char *dest){
+  return byte_buffer_copy(b->recv_message, dest);
 }
 
 grpc_metadata_array* batch_get_recv_trailing_metadata(grpc_haskell_batch* b){
@@ -320,6 +369,14 @@ grpc_byte_buffer** request_call_get_payload(grpc_haskell_request_call* rc){
   return &rc->payload;
 }
 
+long request_call_payload_length(grpc_haskell_request_call* rc){
+  return byte_buffer_length(rc->payload);
+}
+
+int request_call_payload_copy(grpc_haskell_request_call* rc, char *dest){
+  return byte_buffer_copy(rc->payload, dest);
+}
+
 grpc_call_details* request_call_get_details(grpc_haskell_request_call* rc){
   return &rc->details;
 }
@@ -363,10 +420,6 @@ void* grpc_server_register_method_(
   return grpc_server_register_method(server, method, host, payload_handling, 0);
 }
 
-grpc_arg* create_arg_array(size_t n){
-  return malloc(sizeof(grpc_arg)*n);
-}
-
 //Converts our enum into real GRPC #defines. c2hs workaround.
 char* translate_arg_key(enum supported_arg_key key){
   switch (key) {
@@ -387,13 +440,16 @@ char* translate_arg_key(enum supported_arg_key key){
   }
 }
 
-void create_string_arg(grpc_arg* args, size_t i,
-                       enum supported_arg_key key, char* value){
+void create_string_arg(
+  grpc_arg* args,
+  size_t i,
+  enum supported_arg_key key,
+  char* value
+) {
   grpc_arg* arg = args+i;
   arg->type = GRPC_ARG_STRING;
   arg->key = translate_arg_key(key);
-  char* storeValue = malloc(sizeof(char)*(strlen(value)+1));
-  arg->value.string = strcpy(storeValue, value);
+  arg->value.string = value;
 }
 
 void create_int_arg(grpc_arg* args, size_t i,
@@ -402,18 +458,6 @@ void create_int_arg(grpc_arg* args, size_t i,
   arg->type = GRPC_ARG_INTEGER;
   arg->key = translate_arg_key(key);
   arg->value.integer = value;
-}
-
-//Destroys an arg array of the given length. NOTE: the args in the arg array
-//MUST have been created by the create_*_arg functions above!
-void destroy_arg_array(grpc_arg* args, size_t n){
-  for(size_t i = n; i > 0; i--){
-    grpc_arg* arg = args+(i-1);
-    if(arg->type == GRPC_ARG_STRING){
-      free(arg->value.string);
-    }
-  }
-  free(args);
 }
 
 void grpc_auth_context_property_iterator_(

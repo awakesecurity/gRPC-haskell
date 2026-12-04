@@ -7,8 +7,10 @@ module Network.GRPC.Unsafe.Op where
 
 import Control.Monad (when)
 
-import Data.ByteString (ByteString, useAsCStringLen)
+import Data.ByteString (ByteString)
+import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Data.Data (Data)
+import Data.Word (Word8)
 
 import Foreign.C.String (CString)
 import Foreign.Ptr
@@ -18,7 +20,6 @@ import GHC.Generics (Generic)
 import Language.Haskell.TH.Syntax (Lift)
 
 {#import Network.GRPC.Unsafe.Slice#}
-{#import Network.GRPC.Unsafe.ByteBuffer#}
 {#import Network.GRPC.Unsafe.Metadata#}
 
 #include <grpc/grpc.h>
@@ -72,7 +73,7 @@ batchCreate n = do
 -- | Add a GRPC_OP_SEND_MESSAGE op that sends a copy of the given message.
 batchSendMessage :: Batch -> ByteString -> IO ()
 batchSendMessage b bs =
-  useAsCStringLen bs $ \(str, len) -> batchSendMessage' b str len
+  unsafeUseAsCStringLen bs $ \(str, len) -> batchSendMessage' b str len
 
 -- | Add a GRPC_OP_SEND_CLOSE_FROM_CLIENT op.
 {#fun unsafe batch_send_close_from_client as ^ {`Batch'} -> `()'#}
@@ -83,17 +84,17 @@ batchSendMessage b bs =
 -- | Add a GRPC_OP_SEND_STATUS_FROM_SERVER op that sends the given status, a
 -- copy of the given details, and the given number of trailing metadata pairs,
 -- and return the pairs for the caller to set.
-batchSendStatusFromServer ::
+unsafeBatchSendStatusFromServer ::
   Batch -> Int -> StatusCode -> ByteString -> IO MetadataKeyValPtr
-batchSendStatusFromServer b n code details =
-  useAsCStringLen details $ \(str, len) ->
+unsafeBatchSendStatusFromServer b n code details =
+  unsafeUseAsCStringLen details $ \(str, len) ->
     batchSendStatusFromServer' b n code str len
 
 -- | Add a GRPC_OP_RECV_INITIAL_METADATA op. Read its result with
 -- 'batchGetRecvInitialMetadata'.
 {#fun unsafe batch_recv_initial_metadata as ^ {`Batch'} -> `()'#}
 
--- | Add a GRPC_OP_RECV_MESSAGE op. Read its result with 'batchGetRecvMessage'.
+-- | Add a GRPC_OP_RECV_MESSAGE op. Read its result with 'batchRecvMessageCopy'.
 {#fun unsafe batch_recv_message as ^ {`Batch'} -> `()'#}
 
 -- | Add a GRPC_OP_RECV_STATUS_ON_CLIENT op. Read its result with
@@ -109,8 +110,10 @@ batchSendStatusFromServer b n code details =
 {#fun unsafe batch_get_recv_initial_metadata as ^
   {`Batch'} -> `MetadataArray'#}
 
--- | The received message, owned by the 'Batch'. Null if no message arrived.
-{#fun unsafe batch_get_recv_message as ^ {`Batch'} -> `ByteBuffer'#}
+{#fun unsafe batch_recv_message_length as ^ {`Batch'} -> `Int'#}
+
+{#fun unsafe batch_recv_message_copy as ^
+  {`Batch', castPtr `Ptr Word8'} -> `Bool'#}
 
 -- | The received trailing metadata, owned by the 'Batch'.
 {#fun unsafe batch_get_recv_trailing_metadata as ^

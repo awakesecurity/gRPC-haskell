@@ -37,7 +37,7 @@ where
 import Control.Concurrent (rtsSupportsBoundThreads)
 import Control.Concurrent.STM.TVar (newTVarIO)
 import Control.Exception (bracket, onException, throwIO)
-import Control.Monad (unless)
+import Control.Monad (join, unless)
 import Data.List (intersperse)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.Storable (peek)
@@ -45,7 +45,6 @@ import Network.GRPC.LowLevel.Call
 import Network.GRPC.LowLevel.CompletionQueue.Internal
 import Network.GRPC.LowLevel.GRPC
 import qualified Network.GRPC.Unsafe as C
-import qualified Network.GRPC.Unsafe.ByteBuffer as C
 import qualified Network.GRPC.Unsafe.Constants as C
 import qualified Network.GRPC.Unsafe.Metadata as C
 import qualified Network.GRPC.Unsafe.Op as C
@@ -139,9 +138,9 @@ serverRequestCall ::
   -- | call CQ
   CompletionQueue ->
   IO (Either GRPCIOError (ServerCall (MethodPayload mt)))
-serverRequestCall rm s scq ccq = requestCall scq request build
+serverRequestCall rm s scq ccq = join <$> requestCall scq request build
   where
-    payload :: C.RequestCall -> IO (Ptr C.ByteBuffer)
+    payload :: C.RequestCall -> IO (Ptr (Ptr ()))
     payload rc
       | payloadHandling (methodType rm) == C.SrmPayloadNone = pure nullPtr
       | otherwise = C.requestCallGetPayload rc
@@ -164,14 +163,20 @@ serverRequestCall rm s scq ccq = requestCall scq request build
         (unsafeCQ scq)
         tag
 
-    build :: C.RequestCall -> IO (ServerCall (MethodPayload mt))
-    build rc =
-      ServerCall
-        <$> (peek =<< C.requestCallGetCall rc)
-        <*> pure ccq
-        <*> (C.getAllMetadataArray =<< C.requestCallGetMetadata rc)
-        <*> (extractPayload rm =<< payload rc)
-        <*> (C.timeSpec <$> (peek =<< C.requestCallGetDeadline rc))
+    build :: C.RequestCall -> IO (Either GRPCIOError (ServerCall (MethodPayload mt)))
+    build rc = extractPayload rm rc >>= maybe (reject rc) (accept rc)
+
+    reject :: C.RequestCall -> IO (Either GRPCIOError (ServerCall (MethodPayload mt)))
+    reject rc = do
+      call <- peek =<< C.requestCallGetCall rc
+      rejectMissingMessage call <* C.grpcCallUnref call
+
+    accept :: C.RequestCall -> MethodPayload mt -> IO (Either GRPCIOError (ServerCall (MethodPayload mt)))
+    accept rc body = do
+      call <- peek =<< C.requestCallGetCall rc
+      md <- C.getAllMetadataArray =<< C.requestCallGetMetadata rc
+      deadline <- C.timeSpec <$> (peek =<< C.requestCallGetDeadline rc)
+      pure (Right (ServerCall call ccq md body deadline))
 
     dbug = grpcDebug . ("serverRequestCall(R): " ++)
 

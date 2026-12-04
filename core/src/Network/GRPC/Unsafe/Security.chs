@@ -7,6 +7,7 @@ module Network.GRPC.Unsafe.Security where
 
 import Control.Exception (bracket, mask_)
 import Data.ByteString (ByteString, useAsCString, packCString, packCStringLen)
+import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Data.Coerce (coerce)
 import Foreign.C.String (CString)
 import Foreign.C.Types
@@ -100,16 +101,18 @@ authMetadataContextMarshal p =
 
 -- * Auth Contexts
 
-{#fun unsafe auth_context_add_cstring_property as addAuthProperty'
+{#fun unsafe auth_context_add_property as addAuthPropertyRaw
   {`AuthContext',
    useAsCString* `ByteString',
-   useAsCString* `ByteString'}
+   `CString',
+   `Int'}
   -> `()'#}
 
 -- | Adds a new property to the given 'AuthContext'.
 addAuthProperty :: AuthContext -> AuthProperty -> IO ()
 addAuthProperty ctx prop =
-  addAuthProperty' ctx (authPropName prop) (authPropValue prop)
+  unsafeUseAsCStringLen (authPropValue prop) $ \(value, len) ->
+    addAuthPropertyRaw ctx (authPropName prop) value len
 
 -- * Property Iteration
 
@@ -144,23 +147,19 @@ getAuthProperties ctx = withAuthPropertyIterator ctx $ \i -> do
 
 {#fun insecure_credentials_create as ^ {} -> `ChannelCredentials'#}
 
-sslChannelCredentialsCreate :: Maybe ByteString
-                               -> Maybe ByteString
-                               -> Maybe ByteString
-                               -> IO ChannelCredentials
-sslChannelCredentialsCreate (Just s) Nothing Nothing =
-  useAsCString s $ \s' -> sslCredentialsCreateInternal s' nullPtr nullPtr
-sslChannelCredentialsCreate Nothing (Just s1) (Just s2) =
-  useAsCString s1 $ \s1' -> useAsCString s2 $ \s2' ->
-  sslCredentialsCreateInternal nullPtr s1' s2'
-sslChannelCredentialsCreate (Just s1) (Just s2) (Just s3) =
-  useAsCString s1 $ \s1' -> useAsCString s2 $ \s2' -> useAsCString s3 $ \s3' ->
-  sslCredentialsCreateInternal s1' s2' s3'
-sslChannelCredentialsCreate (Just s1) _ _ =
-  useAsCString s1 $ \s1' ->
-  sslCredentialsCreateInternal s1' nullPtr nullPtr
-sslChannelCredentialsCreate _ _ _ =
-  sslCredentialsCreateInternal nullPtr nullPtr nullPtr
+withMaybeCString :: Maybe ByteString -> (CString -> IO a) -> IO a
+withMaybeCString = maybe ($ nullPtr) useAsCString
+
+sslChannelCredentialsCreate ::
+  Maybe ByteString ->
+  Maybe ByteString ->
+  Maybe ByteString ->
+  IO ChannelCredentials
+sslChannelCredentialsCreate root key cert =
+  withMaybeCString root $ \r ->
+  withMaybeCString key $ \k ->
+  withMaybeCString cert $ \c ->
+  sslCredentialsCreateInternal r k c
 
 withChannelCredentials :: Maybe ByteString
                           -> Maybe ByteString
@@ -187,21 +186,19 @@ withInsecureChannelCredentials = bracket insecureCredentialsCreate channelCreden
 
 {#fun insecure_server_credentials_create as ^ {} -> `ServerCredentials'#}
 
-sslServerCredentialsCreate :: Maybe ByteString
-                              -- ^ PEM encoding of the client root certificates.
-                              -- Can be 'Nothing' if SSL authentication of
-                              -- clients is not desired.
-                              -> ByteString
-                              -- ^ Server private key.
-                              -> ByteString
-                              -- ^ Server certificate.
-                              -> SslClientCertificateRequestType
-                              -- ^ How to handle client certificates.
-                              -> IO ServerCredentials
-sslServerCredentialsCreate Nothing k c t =
-  sslServerCredentialsCreateInternal nullPtr k c t
-sslServerCredentialsCreate (Just cc) k c t =
-  useAsCString cc $ \cc' -> sslServerCredentialsCreateInternal cc' k c t
+sslServerCredentialsCreate ::
+  -- | PEM encoding of the client root certificates. Can be 'Nothing' if SSL
+  -- authentication of clients is not desired.
+  Maybe ByteString
+  -- | Server private key.
+  -> ByteString
+  -- | Server certificate.
+  -> ByteString
+  -- | How to handle client certificates.
+  -> SslClientCertificateRequestType
+  -> IO ServerCredentials
+sslServerCredentialsCreate cc k c t =
+  withMaybeCString cc $ \cc' -> sslServerCredentialsCreateInternal cc' k c t
 
 withServerCredentials :: Maybe ByteString
                          -- ^ PEM encoding of the client root certificates.

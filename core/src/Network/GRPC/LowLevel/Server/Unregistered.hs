@@ -1,12 +1,14 @@
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RecordWildCards #-}
 
 module Network.GRPC.LowLevel.Server.Unregistered where
 
-import Control.Exception (bracket, finally, mask)
-import Control.Monad
-import Control.Monad.Trans.Except
+import Control.Monad (void)
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.ByteString (ByteString)
+import Network.GRPC.LowLevel.Call (rejectMissingMessage, withCreatedCall)
 import Network.GRPC.LowLevel.Call.Unregistered
 import Network.GRPC.LowLevel.CompletionQueue.Unregistered (serverRequestCall)
 import Network.GRPC.LowLevel.GRPC
@@ -16,7 +18,7 @@ import Network.GRPC.LowLevel.Server (
   ServerRWHandlerLL,
   ServerReaderHandlerLL,
   ServerWriterHandlerLL,
-  forkServer,
+  forkServerBracket,
   serverRW',
   serverReader',
   serverWriter',
@@ -33,15 +35,10 @@ withServerCall ::
   Server ->
   (ServerCall -> IO (Either GRPCIOError a)) ->
   IO (Either GRPCIOError a)
-withServerCall s f =
-  bracket (serverCreateCall s) cleanup $ \case
-    Left e -> return (Left e)
-    Right c -> f c
-  where
-    cleanup (Left _) = pure ()
-    cleanup (Right c) = do
-      grpcDebug "withServerCall: destroying."
-      destroyServerCall c
+withServerCall s =
+  withCreatedCall
+    (serverCreateCall s)
+    destroyServerCall
 
 -- | Gets a call and then forks the given function on a new thread, with the
 -- new call as input. Blocks until a call is received, then returns immediately.
@@ -52,27 +49,22 @@ withServerCallAsync ::
   Server ->
   (ServerCall -> IO ()) ->
   IO ()
-withServerCallAsync s f = mask $ \unmask ->
-  serverCreateCall s >>= \case
-    Left e -> do
-      grpcDebug $ "withServerCallAsync: call error: " ++ show e
-      return ()
-    Right c -> do
-      wasForkSuccess <- forkServer s handler
-      unless wasForkSuccess destroy
-      where
-        handler = unmask (f c) `finally` destroy
-        -- TODO: We sometimes never finish cleanup if the server
-        -- is shutting down and calls killThread. This causes gRPC
-        -- core to complain about leaks.  I think the cause of
-        -- this is that killThread gets called after we are
-        -- already in destroyServerCall, and wrapping
-        -- uninterruptibleMask doesn't seem to help.  Doesn't
-        -- crash, but does emit annoying log messages.
-        destroy = do
-          grpcDebug "withServerCallAsync: destroying."
-          destroyServerCall c
-          grpcDebug "withServerCallAsync: cleanup finished."
+-- TODO: We sometimes never finish cleanup if the server
+-- is shutting down and calls killThread. This causes gRPC
+-- core to complain about leaks.  I think the cause of
+-- this is that killThread gets called after we are
+-- already in destroyServerCall, and wrapping
+-- uninterruptibleMask doesn't seem to help.  Doesn't
+-- crash, but does emit annoying log messages.
+withServerCallAsync s f =
+  forkServerBracket
+    s
+    (serverCreateCall s)
+    (\c -> grpcDebug "withServerCallAsync: destroying." >> destroyServerCall c)
+    f
+    >>= \case
+      Left e -> grpcDebug $ "withServerCallAsync: call error: " ++ show e
+      Right () -> pure ()
 
 -- | A handler for an unregistered server call; bytestring arguments are the
 -- request body and response body respectively.
@@ -89,53 +81,31 @@ serverHandleNormalCall ::
   ServerHandler ->
   IO (Either GRPCIOError ())
 serverHandleNormalCall s initMeta f =
-  withServerCall s $ \c -> serverHandleNormalCall' s c initMeta f
+  withServerCall s $ \c -> serverHandleNormalCall' c initMeta f
 
 serverHandleNormalCall' ::
-  Server ->
   ServerCall ->
   -- | Initial server metadata.
   MetadataMap ->
   ServerHandler ->
   IO (Either GRPCIOError ())
-serverHandleNormalCall'
-  _
-  sc@ServerCall{unsafeSC = c, callCQ = cq, ..}
-  initMeta
-  f = do
-    grpcDebug "serverHandleNormalCall(U): starting batch."
-    runOps
-      c
-      cq
-      [ OpSendInitialMetadata initMeta
-      , OpRecvMessage
-      ]
-      >>= \case
-        Left x -> do
-          grpcDebug "serverHandleNormalCall(U): ops failed; aborting"
-          return $ Left x
-        Right [OpRecvMessageResult (Just body)] -> do
-          grpcDebug $ "got client metadata: " ++ show metadata
-          grpcDebug $ "call_details host is: " ++ show callHost
-          (rsp, trailMeta, st, ds) <- f sc body
-          -- TODO: We have to put 'OpRecvCloseOnServer' in the response ops,
-          -- or else the client times out. Given this, I have no idea how to
-          -- check for cancellation on the server.
-          runOps
-            c
-            cq
+serverHandleNormalCall' sc@ServerCall{unsafeSC = c, callCQ = cq} initMeta f =
+  runExceptT $ do
+    received <- runOps' c cq [OpSendInitialMetadata initMeta, OpRecvMessage]
+    case received of
+      [OpRecvMessageResult (Just body)] -> do
+        (rsp, trailMeta, st, ds) <- liftIO (f sc body)
+        -- TODO: We have to put 'OpRecvCloseOnServer' in the response ops,
+        -- or else the client times out. Given this, I have no idea how to
+        -- check for cancellation on the server.
+        void $
+          runOps' c cq
             [ OpRecvCloseOnServer
             , OpSendMessage rsp
             , OpSendStatusFromServer trailMeta st ds
             ]
-            >>= \case
-              Left x -> do
-                grpcDebug "serverHandleNormalCall(U): resp failed."
-                return $ Left x
-              Right _ -> do
-                grpcDebug "serverHandleNormalCall(U): ops done."
-                return $ Right ()
-        x -> error $ "impossible pattern match: " ++ show x
+      [OpRecvMessageResult Nothing] -> ExceptT (rejectMissingMessage c)
+      _ -> throwE (GRPCIOInternalUnexpectedRecv "serverHandleNormalCall'")
 
 serverReader ::
   Server ->
@@ -154,9 +124,10 @@ serverWriter ::
   ServerWriterHandlerLL ->
   IO (Either GRPCIOError ())
 serverWriter s sc@ServerCall{unsafeSC = c, callCQ = ccq} initMeta f =
-  runExceptT $ do
-    bs <- recvInitialMessage c ccq
-    ExceptT (serverWriter' s (const bs <$> convertCall sc) initMeta f)
+  streamRecvPrim c ccq >>= \case
+    Left e -> pure (Left e)
+    Right Nothing -> rejectMissingMessage c
+    Right (Just bs) -> serverWriter' s (const bs <$> convertCall sc) initMeta f
 
 serverRW ::
   Server ->

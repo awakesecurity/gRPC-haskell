@@ -236,16 +236,10 @@ withClientCallParent ::
   Maybe (ServerCall b) ->
   (ClientCall -> IO (Either GRPCIOError a)) ->
   IO (Either GRPCIOError a)
-withClientCallParent cl rm tm parent f =
-  bracket (clientCreateCallParent cl rm tm parent) cleanup $ \case
-    Left e -> return (Left e)
-    Right c -> f c
-  where
-    cleanup (Left _) = pure ()
-    cleanup (Right c) = do
-      debugClientCall c
-      grpcDebug "withClientCall(R): destroying."
-      destroyClientCall c
+withClientCallParent cl rm tm parent =
+  withCreatedCall
+    (clientCreateCallParent cl rm tm parent)
+    destroyClientCall
 
 data NormalRequestResult = NormalRequestResult
   { rspBody :: ByteString
@@ -493,34 +487,17 @@ clientRequestParent ::
   MetadataMap ->
   IO (Either GRPCIOError NormalRequestResult)
 clientRequestParent cl@(clientCQ -> cq) p rm tm body initMeta =
-  withClientCallParent cl rm tm p (fmap join . go)
-  where
-    go (unsafeCC -> c) =
-      -- NB: the send and receive operations below *must* be in separate
-      -- batches, or the client hangs when the server can't be reached.
-      runOps
-        c
-        cq
-        [ OpSendInitialMetadata initMeta
-        , OpSendMessage body
-        , OpSendCloseFromClient
-        ]
-        >>= \case
-          Left x -> do
-            grpcDebug "clientRequest(R) : batch error sending."
-            return $ Left x
-          Right rs ->
-            runOps
-              c
-              cq
-              [ OpRecvInitialMetadata
-              , OpRecvMessage
-              , OpRecvStatusOnClient
-              ]
-              >>= \case
-                Left x -> do
-                  grpcDebug "clientRequest(R): batch error receiving.."
-                  return $ Left x
-                Right rs' -> do
-                  grpcDebug $ "clientRequest(R): got " ++ show rs'
-                  return $ Right $ compileNormalRequestResults (rs ++ rs')
+  withClientCallParent cl rm tm p (\(unsafeCC -> c) -> normalRequest c cq initMeta body)
+
+-- NB: the send and receive operations must be in separate batches, or the
+-- client hangs when the server can't be reached.
+normalRequest ::
+  C.Call ->
+  CompletionQueue ->
+  MetadataMap ->
+  ByteString ->
+  IO (Either GRPCIOError NormalRequestResult)
+normalRequest c cq initMeta body = runExceptT $ do
+  sent <- runOps' c cq [OpSendInitialMetadata initMeta, OpSendMessage body, OpSendCloseFromClient]
+  received <- runOps' c cq [OpRecvInitialMetadata, OpRecvMessage, OpRecvStatusOnClient]
+  ExceptT (pure (compileNormalRequestResults (sent ++ received)))

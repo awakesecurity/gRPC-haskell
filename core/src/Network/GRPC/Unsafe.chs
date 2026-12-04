@@ -6,6 +6,7 @@ module Network.GRPC.Unsafe where
 import Control.Monad
 
 import Data.ByteString (ByteString, useAsCString)
+import Data.Word (Word8)
 
 import Foreign.Ptr
 import Foreign.Storable
@@ -13,7 +14,6 @@ import GHC.Exts (IsString(..))
 
 {#import Network.GRPC.Unsafe.Time#}
 import Network.GRPC.Unsafe.Constants
-{#import Network.GRPC.Unsafe.ByteBuffer#}
 {#import Network.GRPC.Unsafe.Op#}
 {#import Network.GRPC.Unsafe.Metadata#}
 {#import Network.GRPC.Unsafe.ChannelArgs#}
@@ -70,7 +70,10 @@ requestCallCreate = do
 {#fun unsafe request_call_get_call as ^ {`RequestCall'} -> `Ptr Call' id#}
 {#fun unsafe request_call_get_deadline as ^ {`RequestCall'} -> `CTimeSpecPtr'#}
 {#fun unsafe request_call_get_metadata as ^ {`RequestCall'} -> `MetadataArray'#}
-{#fun unsafe request_call_get_payload as ^ {`RequestCall'} -> `Ptr ByteBuffer' id#}
+{#fun unsafe request_call_get_payload as ^ {`RequestCall'} -> `Ptr (Ptr ())' id#}
+{#fun unsafe request_call_payload_length as ^ {`RequestCall'} -> `Int'#}
+{#fun unsafe request_call_payload_copy as ^
+  {`RequestCall', castPtr `Ptr Word8'} -> `Bool'#}
 {#fun unsafe request_call_get_details as ^ {`RequestCall'} -> `CallDetails'#}
 
 -- instance def adapted from
@@ -253,7 +256,7 @@ grpcCppVersionMinor = {#const GRPC_CPP_VERSION_MINOR #}
 -- out parameters.
 {#fun grpc_server_request_registered_call as ^
   {`Server',unCallHandle `CallHandle',id `Ptr Call', `CTimeSpecPtr',
-   `MetadataArray', id `Ptr ByteBuffer', `CompletionQueue',
+   `MetadataArray', id `Ptr (Ptr ())', `CompletionQueue',
    `CompletionQueue',unTag `Tag'}
   -> `CallError'#}
 

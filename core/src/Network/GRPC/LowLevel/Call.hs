@@ -14,17 +14,19 @@
 -- `Network.GRPC.LowLevel.Call.Unregistered`.
 module Network.GRPC.LowLevel.Call where
 
+import Control.Exception (bracket)
+import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 (pack)
-import Data.List (intersperse)
+import qualified Data.ByteString.Internal as BI
 import Data.String (IsString)
+import Data.Word (Word8)
 import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (peek)
 import Network.GRPC.LowLevel.CompletionQueue.Internal
-import Network.GRPC.LowLevel.GRPC (MetadataMap, grpcDebug)
+import Network.GRPC.LowLevel.GRPC (GRPCIOError (..), MetadataMap, StatusDetails (..), grpcDebug)
 import qualified Network.GRPC.Unsafe as C
-import qualified Network.GRPC.Unsafe.ByteBuffer as C
 import qualified Network.GRPC.Unsafe.Op as C
 import qualified Network.GRPC.Unsafe.Time as C
 import System.Clock
@@ -44,19 +46,26 @@ type family MethodPayload a where
   MethodPayload 'ServerStreaming = ByteString
   MethodPayload 'BiDiStreaming = ()
 
--- TODO: try replacing this class with a plain old function so we don't have the
--- Payloadable constraint everywhere.
-
 extractPayload ::
   RegisteredMethod mt ->
-  Ptr C.ByteBuffer ->
-  IO (MethodPayload mt)
-extractPayload (RegisteredMethodNormal _ _ _) p =
-  peek p >>= C.copyByteBufferToByteString
-extractPayload (RegisteredMethodClientStreaming _ _ _) _ = return ()
-extractPayload (RegisteredMethodServerStreaming _ _ _) p =
-  peek p >>= C.copyByteBufferToByteString
-extractPayload (RegisteredMethodBiDiStreaming _ _ _) _ = return ()
+  C.RequestCall ->
+  IO (Maybe (MethodPayload mt))
+extractPayload (RegisteredMethodNormal _ _ _) rc = copyRequestPayload rc
+extractPayload (RegisteredMethodClientStreaming _ _ _) _ = return (Just ())
+extractPayload (RegisteredMethodServerStreaming _ _ _) rc = copyRequestPayload rc
+extractPayload (RegisteredMethodBiDiStreaming _ _ _) _ = return (Just ())
+
+readBuffer :: IO Int -> (Ptr Word8 -> IO Bool) -> IO (Maybe ByteString)
+readBuffer getLen copy = do
+  len <- getLen
+  if len < 0
+    then pure Nothing
+    else fmap Just . BI.create len $ \dest -> do
+      ok <- copy dest
+      unless ok $ ioError (userError "readBuffer: cannot read buffer")
+
+copyRequestPayload :: C.RequestCall -> IO (Maybe ByteString)
+copyRequestPayload rc = readBuffer (C.requestCallPayloadLength rc) (C.requestCallPayloadCopy rc)
 
 newtype MethodName = MethodName {unMethodName :: ByteString}
   deriving (Show, Eq, IsString)
@@ -104,18 +113,9 @@ data RegisteredMethod (mt :: GRPCMethodType) where
     RegisteredMethod 'BiDiStreaming
 
 instance Show (RegisteredMethod a) where
-  show (RegisteredMethodNormal x y z) =
-    "RegisteredMethodNormal "
-      ++ concat (intersperse " " [show x, show y, show z])
-  show (RegisteredMethodClientStreaming x y z) =
-    "RegisteredMethodClientStreaming "
-      ++ concat (intersperse " " [show x, show y, show z])
-  show (RegisteredMethodServerStreaming x y z) =
-    "RegisteredMethodServerStreaming "
-      ++ concat (intersperse " " [show x, show y, show z])
-  show (RegisteredMethodBiDiStreaming x y z) =
-    "RegisteredMethodBiDiStreaming "
-      ++ concat (intersperse " " [show x, show y, show z])
+  show rm =
+    "RegisteredMethod" ++ show (methodType rm) ++ " "
+      ++ unwords [show (methodName rm), show (methodEndpoint rm), show (methodHandle rm)]
 
 methodName :: RegisteredMethod mt -> MethodName
 methodName (RegisteredMethodNormal x _ _) = x
@@ -134,6 +134,12 @@ methodType (RegisteredMethodNormal _ _ _) = Normal
 methodType (RegisteredMethodClientStreaming _ _ _) = ClientStreaming
 methodType (RegisteredMethodServerStreaming _ _ _) = ServerStreaming
 methodType (RegisteredMethodBiDiStreaming _ _ _) = BiDiStreaming
+
+methodEndpoint :: RegisteredMethod mt -> Endpoint
+methodEndpoint (RegisteredMethodNormal _ x _) = x
+methodEndpoint (RegisteredMethodClientStreaming _ x _) = x
+methodEndpoint (RegisteredMethodServerStreaming _ x _) = x
+methodEndpoint (RegisteredMethodBiDiStreaming _ x _) = x
 
 -- | Represents one GRPC call (i.e. request) on the client.
 -- This is used to associate send/receive 'Op's with a request.
@@ -157,6 +163,14 @@ serverCallCancel :: ServerCall a -> C.StatusCode -> String -> IO ()
 serverCallCancel sc code reason =
   C.grpcCallCancelWithStatus (unsafeSC sc) code reason C.reserved
 
+missingMessage :: String
+missingMessage = "no request message"
+
+rejectMissingMessage :: C.Call -> IO (Either GRPCIOError a)
+rejectMissingMessage c = do
+  C.grpcCallCancelWithStatus c C.StatusInternal missingMessage C.reserved
+  pure (Left (GRPCIOBadStatusCode C.StatusInternal (StatusDetails (pack missingMessage))))
+
 -- | NB: For now, we've assumed that the method type is all the info we need to
 -- decide the server payload handling method.
 payloadHandling :: GRPCMethodType -> C.ServerRegisterMethodPayloadHandling
@@ -169,15 +183,6 @@ serverCallIsExpired :: ServerCall a -> IO Bool
 serverCallIsExpired sc = do
   C.CTimeSpec currTime <- alloca $ \p -> C.gprNow C.GprClockMonotonic p >> peek p
   return $ currTime > (callDeadline sc)
-
-debugClientCall :: ClientCall -> IO ()
-{-# INLINE debugClientCall #-}
-#ifdef DEBUG
-debugClientCall (ClientCall (C.Call ptr)) =
-  grpcDebug $ "debugCall: client call: " ++ (show ptr)
-#else
-debugClientCall = const $ return ()
-#endif
 
 debugServerCall :: ServerCall a -> IO ()
 #ifdef DEBUG
@@ -194,12 +199,19 @@ debugServerCall = const $ return ()
 
 destroyClientCall :: ClientCall -> IO ()
 destroyClientCall cc = do
-  grpcDebug "Destroying client-side call object."
+  grpcDebug $ "Destroying client-side call object: " ++ show (unsafeCC cc)
   C.grpcCallUnref (unsafeCC cc)
 
 destroyServerCall :: ServerCall a -> IO ()
 destroyServerCall sc@ServerCall{unsafeSC} = do
-  grpcDebug "destroyServerCall(R): entered."
   debugServerCall sc
   grpcDebug $ "Destroying server-side call object: " ++ show unsafeSC
   C.grpcCallUnref unsafeSC
+
+withCreatedCall ::
+  IO (Either GRPCIOError c) ->
+  (c -> IO ()) ->
+  (c -> IO (Either GRPCIOError a)) ->
+  IO (Either GRPCIOError a)
+withCreatedCall create destroy f =
+  bracket create (either (const (pure ())) destroy) (either (pure . Left) f)

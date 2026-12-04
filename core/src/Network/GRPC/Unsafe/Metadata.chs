@@ -6,7 +6,8 @@ module Network.GRPC.Unsafe.Metadata where
 
 import Control.Exception
 import Control.Monad
-import Data.ByteString (ByteString, useAsCString, useAsCStringLen)
+import Data.ByteString (ByteString)
+import Data.ByteString.Unsafe (unsafeUseAsCStringLen)
 import Foreign.C.String
 import Foreign.Ptr
 import Foreign.Storable
@@ -60,16 +61,31 @@ metadataAlloc n = do
 -- 'MetadataKeyValPtr'. No error checking is performed to ensure the index is
 -- in bounds!
 {#fun unsafe set_metadata_key_val as setMetadataKeyVal'
-  {useAsCString* `ByteString', `CString', `Int',
+  {`CString', `Int', `CString', `Int',
    `MetadataKeyValPtr', `Int'} -> `()'#}
 
-setMetadataKeyVal :: ByteString
-                     -> ByteString
-                     -> MetadataKeyValPtr
-                     -> Int
-                     -> IO ()
-setMetadataKeyVal k v m i =
-  useAsCStringLen v $ \(vStr, vLen) -> setMetadataKeyVal' k vStr vLen m i
+-- | /O(m + n)/ Set the key and value of the metadata pair at the given index,
+-- where @m@ and @n@ are the lengths of the key and value. Both are copied, so
+-- the 'ByteString's need not outlive the call.
+--
+-- This function is /unsafe/. It does not check the index, and it assumes the
+-- 'MetadataKeyValPtr' has not been freed. The index must be less than the
+-- number of pairs the array was allocated with, since any other index writes
+-- outside the allocation.
+unsafeSetMetadataKeyVal ::
+  -- | The metadata key.
+  ByteString ->
+  -- | The metadata value.
+  ByteString ->
+  -- | The array to write into.
+  MetadataKeyValPtr ->
+  -- | The index of the pair to set.
+  Int ->
+  IO ()
+unsafeSetMetadataKeyVal k v m i =
+  unsafeUseAsCStringLen k $ \(kStr, kLen) ->
+    unsafeUseAsCStringLen v $ \(vStr, vLen) ->
+      setMetadataKeyVal' kStr kLen vStr vLen m i
 
 {#fun unsafe get_metadata_key as getMetadataKey'
   {`MetadataKeyValPtr', `Int'} -> `Slice'#}
@@ -87,19 +103,26 @@ getMetadataVal :: MetadataKeyValPtr -> Int -> IO ByteString
 getMetadataVal m i = do vStr <- getMetadataVal' m i
                         sliceToByteString vStr
 
-createMetadata :: MetadataMap -> IO (MetadataKeyValPtr, Int)
-createMetadata m = do
-  let indexedKeyVals = zip [0..] $ toList m
-      l = length indexedKeyVals
-  bracketOnError (metadataAlloc l) (`metadataFree` l) $ \metadata -> do
-    forM_ indexedKeyVals $ \(i,(k,v)) -> setMetadataKeyVal k v metadata i
-    return (metadata, l)
+setMetadata :: MetadataKeyValPtr -> MetadataMap -> IO ()
+setMetadata kvs m =
+  forM_ (zip [0 ..] (toList m)) $ \(i, (k, v)) ->
+    unsafeSetMetadataKeyVal k v kvs i
 
-withPopulatedMetadataKeyValPtr :: MetadataMap
-                                  -> ((MetadataKeyValPtr, Int) -> IO a)
-                                  -> IO a
-withPopulatedMetadataKeyValPtr m = bracket (createMetadata m)
-                                           (uncurry metadataFree)
+createMetadata :: MetadataMap -> IO (MetadataKeyValPtr, Int)
+createMetadata m =
+  bracketOnError (metadataAlloc len) (`metadataFree` len) $ \metadata -> do
+    setMetadata metadata m
+    return (metadata, len)
+  where
+    len :: Int
+    len = length (toList m)
+
+withPopulatedMetadataKeyValPtr ::
+  MetadataMap ->
+  ((MetadataKeyValPtr, Int) -> IO a) ->
+  IO a
+withPopulatedMetadataKeyValPtr m =
+  bracket (createMetadata m) (uncurry metadataFree)
 
 getAllMetadataArray :: MetadataArray -> IO MetadataMap
 getAllMetadataArray m = do

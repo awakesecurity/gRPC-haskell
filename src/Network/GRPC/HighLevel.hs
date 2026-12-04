@@ -50,4 +50,5 @@ where
 
 import Network.GRPC.HighLevel.Generated
 import Network.GRPC.HighLevel.Server
+import Network.GRPC.HighLevel.Server.Unregistered (serverLoop)
 import Network.GRPC.LowLevel

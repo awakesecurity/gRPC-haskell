@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedLists #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -125,6 +126,11 @@ lowLevelTests =
     , testBatchBuildFailure
     , testLongMetadata
     , testLargePayload
+    , testMissingRequestMessage
+    , testMissingRequestMessageServerStreaming
+    , testMissingRequestMessageUnregistered
+    , testMissingRequestMessageUnregisteredServerStreaming
+    , testEmptyPayload
     ]
 
 testGRPCBracket :: TestTree
@@ -393,8 +399,9 @@ testServerCancel =
   where
     client c = do
       rm <- clientRegisterMethodNormal c "/foo"
-      Left (GRPCIOBadStatusCode s _) <- clientRequest c rm 10 "" mempty
-      s @?= StatusCancelled
+      clientRequest c rm 10 "" mempty >>= \case
+        Left (GRPCIOBadStatusCode s _) -> s @?= StatusCancelled
+        r -> assertFailure ("expected a cancellation, got: " ++ show r)
     server s = do
       let rm = head (normalMethods s)
       r <- serverHandleNormalCall s rm mempty $ \c -> do
@@ -685,7 +692,7 @@ testCustomUserAgent =
     server = TestServer (serverConf (["/foo"], [], [], [])) $ \s -> do
       let rm = head (normalMethods s)
       serverHandleNormalCall s rm mempty $ \c -> do
-        ua <- case toList $ (unMap $ metadata c) M.! "user-agent" of
+        ua <- case M.findWithDefault [] "user-agent" (unMap (metadata c)) of
           [] -> fail "user-agent missing from metadata."
           [ua] -> return ua
           _ -> fail "multiple user-agent keys."
@@ -820,7 +827,7 @@ testIdleStreams =
             -- Blocks until the client half-closes.
             void recv
             pure (mempty, StatusOk, "")
-          else void $ U.serverHandleNormalCall' s call mempty $ \_ _ ->
+          else void $ U.serverHandleNormalCall' call mempty $ \_ _ ->
             pure ("pong", mempty, StatusOk, "")
 
     client parked release c = do
@@ -1230,6 +1237,126 @@ testLargePayload =
         assertBool "request body mismatch" (payload c == request)
         return (response, mempty, StatusOk, "")
       r @?= Right ()
+
+testEmptyPayload :: TestTree
+testEmptyPayload =
+  csTest "empty request body" client server (["/foo"], [], [], [])
+  where
+    client :: Client -> IO ()
+    client c = do
+      rm :: RegisteredMethod 'Normal <- clientRegisterMethodNormal c "/foo"
+      clientRequest c rm 10 "" mempty >>= do
+        checkReqRslt $ \NormalRequestResult{..} -> do
+          rspCode @?= StatusOk
+          rspBody @?= ""
+
+    server :: Server -> IO ()
+    server s = do
+      let rm :: RegisteredMethod 'Normal
+          rm = head (normalMethods s)
+      r :: Either GRPCIOError () <-
+        serverHandleNormalCall s rm mempty $ \(c :: ServerCall ByteString) -> do
+          payload c @?= ""
+          return ("", mempty, StatusOk, "")
+      r @?= Right ()
+
+testMissingRequestMessage :: TestTree
+testMissingRequestMessage =
+  csTest "request without a message is rejected with INTERNAL" client server (["/foo"], [], [], [])
+  where
+    client :: Client -> IO ()
+    client c = do
+      rm :: RegisteredMethod 'Normal <- clientRegisterMethodNormal c "/foo"
+      code :: StatusCode <- sendNoMessage c rm
+      code @?= StatusInternal
+      clientRequest c rm 10 "Hello!" mempty >>= do
+        checkReqRslt $ \NormalRequestResult{..} -> rspCode @?= StatusOk
+
+    server :: Server -> IO ()
+    server s = do
+      let rm :: RegisteredMethod 'Normal
+          rm = head (normalMethods s)
+      serverHandleNormalCall s rm mempty dummyHandler >>= \case
+        Left (GRPCIOBadStatusCode StatusInternal _) -> pure ()
+        (r :: Either GRPCIOError ()) -> assertFailure ("expected an INTERNAL rejection, got: " ++ show r)
+      r :: Either GRPCIOError () <-
+        serverHandleNormalCall s rm mempty $ \(c :: ServerCall ByteString) -> do
+          payload c @?= "Hello!"
+          return ("reply", mempty, StatusOk, "")
+      r @?= Right ()
+
+testMissingRequestMessageServerStreaming :: TestTree
+testMissingRequestMessageServerStreaming =
+  csTest "server streaming request without a message is rejected with INTERNAL" client server ([], [], ["/feed"], [])
+  where
+    client :: Client -> IO ()
+    client c = do
+      rm :: RegisteredMethod 'ServerStreaming <- clientRegisterMethodServerStreaming c "/feed"
+      code :: StatusCode <- sendNoMessage c rm
+      code @?= StatusInternal
+
+    server :: Server -> IO ()
+    server s = do
+      r :: Either GRPCIOError () <-
+        serverWriter s (head (sstreamingMethods s)) mempty $
+          \(_ :: ServerCall ByteString) (_ :: StreamSend ByteString) -> pure (mempty, StatusOk, "")
+      case r of
+        Left (GRPCIOBadStatusCode StatusInternal _) -> pure ()
+        _ -> assertFailure ("expected an INTERNAL rejection, got: " ++ show r)
+
+testMissingRequestMessageUnregistered :: TestTree
+testMissingRequestMessageUnregistered =
+  csTest "unregistered request without a message is rejected with INTERNAL" client server ([], [], [], [])
+  where
+    client :: Client -> IO ()
+    client c = do
+      code <- U.withClientCall c "/foo" 10 (noMessageCall c) >>= statusOf
+      code @?= StatusInternal
+      U.clientRequest c "/foo" 10 "Hello!" mempty >>= checkReqRslt (\NormalRequestResult{..} -> rspCode @?= StatusOk)
+
+    server :: Server -> IO ()
+    server s = do
+      U.serverHandleNormalCall s mempty (\_ _ -> pure dummyResp) >>= \case
+        Left (GRPCIOBadStatusCode StatusInternal _) -> pure ()
+        r -> assertFailure ("expected an INTERNAL rejection, got: " ++ show r)
+      r <- U.serverHandleNormalCall s mempty $ \_ body -> do
+        body @?= "Hello!"
+        pure ("reply", mempty, StatusOk, "")
+      r @?= Right ()
+
+testMissingRequestMessageUnregisteredServerStreaming :: TestTree
+testMissingRequestMessageUnregisteredServerStreaming =
+  csTest "unregistered server streaming request without a message is rejected with INTERNAL" client server ([], [], [], [])
+  where
+    client :: Client -> IO ()
+    client c = do
+      code <- U.withClientCall c "/feed" 10 (noMessageCall c) >>= statusOf
+      code @?= StatusInternal
+
+    server :: Server -> IO ()
+    server s = do
+      r :: Either GRPCIOError () <-
+        U.withServerCall s $ \sc ->
+          U.serverWriter s sc mempty $ \(_ :: ServerCall ByteString) (_ :: StreamSend ByteString) ->
+            pure (mempty, StatusOk, "")
+      case r of
+        Left (GRPCIOBadStatusCode StatusInternal _) -> pure ()
+        _ -> assertFailure ("expected an INTERNAL rejection, got: " ++ show r)
+
+sendNoMessage :: Client -> RegisteredMethod mt -> IO StatusCode
+sendNoMessage c rm = withClientCall c rm 10 (noMessageCall c) >>= statusOf
+
+noMessageCall :: Client -> ClientCall -> IO (Either GRPCIOError [OpRecvResult])
+noMessageCall c cc = do
+  sent <- runOps (unsafeCC cc) (clientCQ c) [OpSendInitialMetadata mempty, OpSendCloseFromClient]
+  case sent of
+    Left e -> pure (Left e)
+    Right _ -> runOps (unsafeCC cc) (clientCQ c) [OpRecvInitialMetadata, OpRecvMessage, OpRecvStatusOnClient]
+
+statusOf :: Either GRPCIOError [OpRecvResult] -> IO StatusCode
+statusOf r = case r of
+  Right [_, _, OpRecvStatusOnClientResult _ code _] -> pure code
+  _ -> assertFailure ("unexpected result: " ++ show r)
 
 --------------------------------------------------------------------------------
 -- Utilities and helpers
