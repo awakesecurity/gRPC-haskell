@@ -8,7 +8,6 @@
 module Network.GRPC.HighLevel.Server where
 
 import qualified Control.Exception as CE
-import Control.Monad
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Lazy as BL
 import Network.GRPC.LowLevel
@@ -198,33 +197,10 @@ handleCallError logMsg (Left (GRPCIODecodeError e)) =
   logMsg $ "Decoding error: " ++ show e
 handleCallError logMsg (Left (GRPCIOHandlerException e)) =
   logMsg $ "Handler exception caught: " ++ show e
+handleCallError logMsg (Left (GRPCIOBadStatusCode code _)) =
+  logMsg $ "Call failed with status " ++ show code
 handleCallError logMsg (Left x) =
   logMsg $ show x ++ ": This probably indicates a bug in gRPC-haskell. Please report this error."
-
-loopWError ::
-  Int ->
-  ServerOptions ->
-  IO (Either GRPCIOError a) ->
-  IO ()
-loopWError i o@ServerOptions{..} f = do
-  when (i `mod` 100 == 0) $ putStrLn $ "i = " ++ show i
-  f >>= handleCallError optLogger
-  loopWError (i + 1) o f
-
--- TODO: options for setting initial/trailing metadata
-handleLoop ::
-  Server ->
-  ServerOptions ->
-  (Handler a, RegisteredMethod a) ->
-  IO ()
-handleLoop s o (UnaryHandler _ f, rm) =
-  loopWError 0 o $ serverHandleNormalCall s rm mempty $ convertServerHandler f
-handleLoop s o (ClientStreamHandler _ f, rm) =
-  loopWError 0 o $ serverReader s rm mempty $ convertServerReaderHandler f
-handleLoop s o (ServerStreamHandler _ f, rm) =
-  loopWError 0 o $ serverWriter s rm mempty $ convertServerWriterHandler f
-handleLoop s o (BiDiStreamHandler _ f, rm) =
-  loopWError 0 o $ serverRW s rm mempty $ convertServerRWHandler f
 
 data ServerOptions = ServerOptions
   { optNormalHandlers :: [Handler 'Normal]
@@ -275,6 +251,3 @@ defaultOptions =
     , optMaxReceiveMessageLength = Nothing
     , optMaxMetadataSize = Nothing
     }
-
-serverLoop :: ServerOptions -> IO ()
-serverLoop _opts = fail "Registered method-based serverLoop NYI"

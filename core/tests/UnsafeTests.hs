@@ -16,11 +16,10 @@ import GHC.Exts
 import Network.GRPC.LowLevel.GRPC (MetadataMap (..))
 import qualified Network.GRPC.LowLevel.GRPC.MetadataMap as MD
 import Network.GRPC.Unsafe
-import Network.GRPC.Unsafe.ByteBuffer
 import Network.GRPC.Unsafe.ChannelArgs
 import Network.GRPC.Unsafe.Metadata
+import Network.GRPC.Unsafe.Op
 import Network.GRPC.Unsafe.Security
-import Network.GRPC.Unsafe.Slice
 import Network.GRPC.Unsafe.Time
 import System.Clock
 import Test.QuickCheck.Gen
@@ -32,29 +31,24 @@ unsafeTests :: TestTree
 unsafeTests =
   testGroup
     "Unit tests for unsafe C bindings"
-    [ roundtripSliceUnit "\NULabc\NUL"
-    , roundtripSliceUnit largeByteString
-    , roundtripByteBufferUnit largeByteString
-    , roundtripTimeSpec (TimeSpec 123 123)
+    [ roundtripTimeSpec (TimeSpec 123 123)
     , testMetadata
     , testMetadataOrdering
     , testMetadataOrderingProp
     , testNow
-    , testCreateDestroyMetadata
     , testCreateDestroyMetadataKeyVals
     , testCreateDestroyDeadline
     , testCreateDestroyChannelArgs
     , testCreateDestroyClientCreds
     , testCreateDestroyServerCreds
+    , testCreateDestroyBatch
     ]
 
 unsafeProperties :: TestTree
 unsafeProperties =
   testGroup
     "QuickCheck properties for unsafe C bindings"
-    [ roundtripSliceQC
-    , roundtripByteBufferQC
-    , roundtripMetadataQC
+    [ roundtripMetadataQC
     , metadataIsList
     , roundtripMetadataOrdering
     ]
@@ -78,7 +72,7 @@ roundtripMetadataKeyVals :: MetadataMap -> IO MetadataMap
 roundtripMetadataKeyVals m = do
   (kvPtr, l) <- createMetadata m
   m' <- getAllMetadata kvPtr l
-  metadataFree kvPtr
+  metadataFree kvPtr l
   return m'
 
 roundtripMetadataQC :: TestTree
@@ -96,51 +90,6 @@ roundtripMetadataOrdering =
   QC.testProperty "Metadata map ordering" $
     QC.ioProperty . checkMetadataOrdering
 
-largeByteString :: B.ByteString
-largeByteString = B.pack $ take (32 * 1024 * 1024) $ cycle [97 .. 99]
-
-roundtripSlice :: B.ByteString -> IO B.ByteString
-roundtripSlice bs = do
-  slice <- byteStringToSlice bs
-  unslice <- sliceToByteString slice
-  freeSlice slice
-  return unslice
-
-roundtripSliceQC :: TestTree
-roundtripSliceQC = QC.testProperty "Slice roundtrip: QuickCheck" $
-  \bs -> QC.ioProperty $ do
-    bs' <- roundtripSlice bs
-    return $ bs == bs'
-
-roundtripSliceUnit :: B.ByteString -> TestTree
-roundtripSliceUnit bs = testCase "ByteString slice roundtrip" $ do
-  unslice <- roundtripSlice bs
-  unslice @?= bs
-
-roundtripByteBuffer :: B.ByteString -> IO B.ByteString
-roundtripByteBuffer bs = do
-  slice <- byteStringToSlice bs
-  buffer <- grpcRawByteBufferCreate slice 1
-  reader <- byteBufferReaderCreate buffer
-  readSlice <- grpcByteBufferReaderReadall reader
-  bs' <- sliceToByteString readSlice
-  freeSlice slice
-  byteBufferReaderDestroy reader
-  grpcByteBufferDestroy buffer
-  freeSlice readSlice
-  return bs'
-
-roundtripByteBufferQC :: TestTree
-roundtripByteBufferQC = QC.testProperty "ByteBuffer roundtrip: QuickCheck" $
-  \bs -> QC.ioProperty $ do
-    bs' <- roundtripByteBuffer bs
-    return $ bs == bs'
-
-roundtripByteBufferUnit :: B.ByteString -> TestTree
-roundtripByteBufferUnit bs = testCase "ByteBuffer roundtrip" $ do
-  bs' <- roundtripByteBuffer bs
-  bs' @?= bs
-
 roundtripTimeSpec :: TimeSpec -> TestTree
 roundtripTimeSpec t = testCase "CTimeSpec roundtrip" $ do
   p <- malloc
@@ -153,9 +102,9 @@ roundtripTimeSpec t = testCase "CTimeSpec roundtrip" $ do
 testMetadata :: TestTree
 testMetadata = testCase "Metadata setter/getter roundtrip" $ do
   m <- metadataAlloc 3
-  setMetadataKeyVal "hello" "world" m 0
-  setMetadataKeyVal "foo" "bar" m 1
-  setMetadataKeyVal "Haskell" "Curry" m 2
+  unsafeSetMetadataKeyVal "hello" "world" m 0
+  unsafeSetMetadataKeyVal "foo" "bar" m 1
+  unsafeSetMetadataKeyVal "Haskell" "Curry" m 2
   k0 <- getMetadataKey m 0
   v0 <- getMetadataVal m 0
   k1 <- getMetadataKey m 1
@@ -168,7 +117,7 @@ testMetadata = testCase "Metadata setter/getter roundtrip" $ do
   v1 @?= "bar"
   k2 @?= "Haskell"
   v2 @?= "Curry"
-  metadataFree m
+  metadataFree m 3
 
 testMetadataOrdering :: TestTree
 testMetadataOrdering = testCase "Metadata map ordering (simple)" $ do
@@ -204,7 +153,7 @@ checkMetadataOrdering md0 = do
     let n = length ikvps
     withMetadataKeyValPtr n $ \m -> do
       let deref i = (,) <$> getMetadataKey m i <*> getMetadataVal m i
-      mapM_ (\((k, v), i) -> setMetadataKeyVal k v m i) ikvps
+      mapM_ (\((k, v), i) -> unsafeSetMetadataKeyVal k v m i) ikvps
       mapM_ (\(kvp, i) -> deref i >>= (@?= kvp)) ikvps
       getAllMetadata m n
   ok md1
@@ -212,11 +161,7 @@ checkMetadataOrdering md0 = do
   mapM_ (uncurry (@?=)) [(x, y) | x <- [md0, md1], y <- [md0, md1]]
 
 currTimeMillis :: ClockType -> IO Int
-currTimeMillis t = do
-  gprT <- gprNow t
-  tMillis <- gprTimeToMillis gprT
-  timespecDestroy gprT
-  return tMillis
+currTimeMillis t = alloca $ \gprT -> gprNow t gprT >> gprTimeToMillis gprT
 
 testNow :: TestTree
 testNow = testCase "Create/destroy various clock types" $ do
@@ -224,10 +169,6 @@ testNow = testCase "Create/destroy various clock types" $ do
   _ <- currTimeMillis GprClockRealtime
   _ <- currTimeMillis GprClockPrecise
   return ()
-
-testCreateDestroyMetadata :: TestTree
-testCreateDestroyMetadata = testCase "Create/destroy metadataArrayPtr" $ do
-  grpc $ withMetadataArrayPtr $ const $ return ()
 
 testCreateDestroyMetadataKeyVals :: TestTree
 testCreateDestroyMetadataKeyVals = testCase "Create/destroy metadata key/values" $ do
@@ -255,15 +196,29 @@ testCreateDestroyClientCreds =
 
 testCreateDestroyServerCreds :: TestTree
 testCreateDestroyServerCreds =
-  testCase "Create/destroy server credentials"
-    $ grpc
-    $ withServerCredentials
-      Nothing
-      "tests/ssl/testServerKey.pem"
-      "tests/ssl/testServerCert.pem"
-      SslDontRequestClientCertificate
-    $ const
-    $ return ()
+  testCase "Create/destroy server credentials" $
+    grpc $ do
+      key <- B.readFile "tests/ssl/localhost.key"
+      cert <- B.readFile "tests/ssl/localhost.crt"
+      withServerCredentials Nothing key cert SslDontRequestClientCertificate $
+        const $
+          return ()
+
+testCreateDestroyBatch :: TestTree
+testCreateDestroyBatch =
+  testCase "Create/destroy batch with every op" $ grpc $ do
+    batch <- batchCreate 2
+    initial <- batchSendInitialMetadata batch 1
+    unsafeSetMetadataKeyVal "initial" (B.replicate 64 120) initial 0
+    batchSendMessage batch "message"
+    batchSendCloseFromClient batch
+    trailing <- unsafeBatchSendStatusFromServer batch 1 StatusOk "details"
+    unsafeSetMetadataKeyVal "trailing" (B.replicate 64 120) trailing 0
+    batchRecvInitialMetadata batch
+    batchRecvMessage batch
+    batchRecvStatusOnClient batch
+    batchRecvCloseOnServer batch
+    batchDestroy batch
 
 grpc :: IO a -> IO ()
 grpc = bracket_ grpcInit grpcShutdownBlocking . void

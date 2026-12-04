@@ -32,7 +32,7 @@ import Control.Concurrent.STM.TVar (
   writeTVar,
  )
 import Control.Concurrent.Async (async, wait)
-import Control.Exception (bracket, bracketOnError, mask, onException)
+import Control.Exception (bracket, bracketOnError, finally, mask, onException)
 import Control.Monad
 import Control.Monad.IO.Class
 import Control.Monad.Trans.Except
@@ -90,10 +90,25 @@ data Server = Server
 -- errors at the C level of the library, not to ensure that application layer
 -- operations in user code complete successfully.
 forkServer :: Server -> IO () -> IO Bool
-forkServer Server{..} f = do
+forkServer s f = forkServerFinally s f (pure ())
+
+forkServerBracket ::
+  Server ->
+  IO (Either GRPCIOError a) ->
+  (a -> IO ()) ->
+  (a -> IO ()) ->
+  IO (Either GRPCIOError ())
+forkServerBracket s acquire release use = mask $ \restore -> do
+  acquired <- acquire
+  case acquired of
+    Left e -> pure (Left e)
+    Right a -> Right () <$ forkServerFinally s (restore (use a)) (release a)
+
+forkServerFinally :: Server -> IO () -> IO () -> IO Bool
+forkServerFinally Server{..} f finalizer = do
   shutdown <- readTVarIO serverShuttingDown
   case shutdown of
-    True -> return False
+    True -> False <$ finalizer
     False -> do
       -- NB: The spawned thread waits on 'ready' before running 'f' to ensure
       -- that its ThreadId is inserted into outstandingForks before the cleanup
@@ -102,7 +117,11 @@ forkServer Server{..} f = do
       -- subsequent deadlock in stopServer. We can use a dead-list instead if we
       -- need something more performant.
       ready <- newTVarIO Nothing
-      tid <- forkFinally (atomically (maybe retry pure =<< readTVar ready) >>= (`when` f)) cleanup
+      tid <-
+        forkFinally
+          (atomically (maybe retry pure =<< readTVar ready) >>= (`when` f))
+          (\_ -> finalizer `finally` cleanup)
+          `onException` finalizer
 
       registered <- atomically $ do
         stopping <- readTVar serverShuttingDown
@@ -110,24 +129,16 @@ forkServer Server{..} f = do
         writeTVar ready (Just (not stopping))
         pure (not stopping)
 
-      debug
+      tids <- readTVarIO outstandingForks
+      grpcDebug ("after fork and bookkeeping: outstandingForks=" ++ show tids)
 
       return registered
   where
-    cleanup _ = do
+    cleanup :: IO ()
+    cleanup = do
       tid <- myThreadId
       atomically $ modifyTVar' outstandingForks (S.delete tid)
 
-#ifdef DEBUG
-    -- This is intentionally moved outside of the 'do' block so that this file
-    -- can be auto-formatted by fourmolu. Fourmolu's support for formatting CPP
-    -- fails inside of 'do' blocks.
-    debug = do
-      tids <- readTVarIO outstandingForks
-      grpcDebug ("after fork and bookkeeping: outstandingForks=" ++ show tids)
-# else
-    debug = pure ()
-#endif
 
 -- | Configuration for SSL.
 data ServerSSLConfig = ServerSSLConfig
@@ -408,17 +419,10 @@ withServerCall ::
   RegisteredMethod mt ->
   (ServerCall (MethodPayload mt) -> IO (Either GRPCIOError a)) ->
   IO (Either GRPCIOError a)
-withServerCall s rm f =
-  bracket (serverCreateCall s rm) cleanup $ \case
-    Left e -> return (Left e)
-    Right c -> do
-      debugServerCall c
-      f c
-  where
-    cleanup (Left _) = pure ()
-    cleanup (Right c) = do
-      grpcDebug "withServerCall(R): destroying."
-      destroyServerCall c
+withServerCall s rm =
+  withCreatedCall
+    (serverCreateCall s rm)
+    destroyServerCall
 
 --------------------------------------------------------------------------------
 -- serverReader (server side of client streaming mode)

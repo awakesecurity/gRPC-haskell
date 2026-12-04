@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedLists #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -20,10 +21,12 @@ import Control.Concurrent (
 import Control.Concurrent.Async
 import Control.Exception (
   AsyncException,
+  ErrorCall (..),
   MaskingState (..),
   catch,
   finally,
   getMaskingState,
+  try,
   uninterruptibleMask_,
  )
 import Control.Monad
@@ -33,14 +36,19 @@ import Data.ByteString (
   isPrefixOf,
   isSuffixOf,
  )
+import qualified Data.ByteString as B
 import Data.Either (isLeft)
+import Data.IORef (IORef, mkWeakIORef, newIORef, readIORef)
 import Data.List (find)
 import qualified Data.Map.Strict as M
+import Data.Maybe (isNothing)
 import qualified Data.Set as S
 import GHC.Conc (readTVarIO)
 import GHC.Exts (fromList, toList)
 import Network.GRPC.LowLevel
+import Network.GRPC.LowLevel.Call (ClientCall (unsafeCC))
 import qualified Network.GRPC.LowLevel.Call.Unregistered as U
+import Network.GRPC.LowLevel.Client (Client (clientCQ))
 import qualified Network.GRPC.LowLevel.Client.Unregistered as U
 import Network.GRPC.LowLevel.CompletionQueue (
   createCompletionQueue,
@@ -49,16 +57,20 @@ import Network.GRPC.LowLevel.CompletionQueue (
   startCompletion,
  )
 import Network.GRPC.LowLevel.GRPC (startGRPC, stopGRPC, threadDelaySecs)
+import Network.GRPC.LowLevel.Op (runOps)
 import Network.GRPC.LowLevel.Server (
   Server (outstandingForks, serverShuttingDown),
   forkServer,
  )
 import qualified Network.GRPC.LowLevel.Server.Unregistered as U
 import Network.GRPC.Unsafe (
+  CallError (..),
   grpcCppVersionMajor,
   grpcCppVersionMinor,
   grpcIsInitialized,
  )
+import System.Mem (performMajorGC)
+import System.Mem.Weak (deRefWeak)
 import System.Timeout (timeout)
 import Test.Tasty
 import Test.Tasty.HUnit as HU (
@@ -109,6 +121,16 @@ lowLevelTests =
     , testRunCompletionMasked
     , testStopServerInterrupted
     , testForkServerDuringStop
+    , testAuthCallbacksReleased
+    , testBatchRepeatedOp
+    , testBatchBuildFailure
+    , testLongMetadata
+    , testLargePayload
+    , testMissingRequestMessage
+    , testMissingRequestMessageServerStreaming
+    , testMissingRequestMessageUnregistered
+    , testMissingRequestMessageUnregisteredServerStreaming
+    , testEmptyPayload
     ]
 
 testGRPCBracket :: TestTree
@@ -318,7 +340,12 @@ testAuthMetadataTransfer =
       newProps <- getAuthProperties authCtx
       let addedProp = find ((== "foo1") . authPropName) newProps
       addedProp @?= Just (AuthProperty "foo1" "bar1")
-      return $ ClientMetadataCreateResult [("foo", "bar")] StatusOk ""
+      return $ ClientMetadataCreateResult authMD StatusOk ""
+    authMD :: MetadataMap
+    authMD =
+      [ ("foo", "bar")
+      , ("x-auth-metadata-over-23-bytes", B.replicate 64 120)
+      ]
     clientConf =
       stdClientConf
         { clientSSLConfig =
@@ -338,7 +365,7 @@ testAuthMetadataTransfer =
 
     serverProcessor :: Maybe ProcessMeta
     serverProcessor = Just $ \authCtx m -> do
-      let expected = fromList [("foo", "bar")]
+      let expected = authMD
 
       props <- getAuthProperties authCtx
       let clientProp = find ((== "foo1") . authPropName) props
@@ -372,8 +399,9 @@ testServerCancel =
   where
     client c = do
       rm <- clientRegisterMethodNormal c "/foo"
-      Left (GRPCIOBadStatusCode s _) <- clientRequest c rm 10 "" mempty
-      s @?= StatusCancelled
+      clientRequest c rm 10 "" mempty >>= \case
+        Left (GRPCIOBadStatusCode s _) -> s @?= StatusCancelled
+        r -> assertFailure ("expected a cancellation, got: " ++ show r)
     server s = do
       let rm = head (normalMethods s)
       r <- serverHandleNormalCall s rm mempty $ \c -> do
@@ -664,7 +692,7 @@ testCustomUserAgent =
     server = TestServer (serverConf (["/foo"], [], [], [])) $ \s -> do
       let rm = head (normalMethods s)
       serverHandleNormalCall s rm mempty $ \c -> do
-        ua <- case toList $ (unMap $ metadata c) M.! "user-agent" of
+        ua <- case M.findWithDefault [] "user-agent" (unMap (metadata c)) of
           [] -> fail "user-agent missing from metadata."
           [ua] -> return ua
           _ -> fail "multiple user-agent keys."
@@ -736,8 +764,9 @@ testClientMaxReceiveMessageLengthChannelArg :: TestTree
 testClientMaxReceiveMessageLengthChannelArg = do
   testGroup
     "max receive message length channel arg (client channel)"
-    [ csTest' "payload size < small bound succeeds" shouldSucceed server
+    [ csTest' "payload size < small bound succeeds" (shouldSucceed 4) server
     , csTest' "payload size > small bound fails" shouldFail server
+    , csTest' "payload size < bound too large for a C int succeeds" (shouldSucceed (2 ^ (40 :: Int))) server
     ]
   where
     -- The server always sends a 4-byte payload
@@ -754,9 +783,9 @@ testClientMaxReceiveMessageLengthChannelArg = do
       where
         conf = ClientConfig "localhost:50051" [MaxReceiveMessageLength n] Nothing Nothing
 
-    -- Expect success when the max recv payload size is set to 4 bytes, and we
-    -- are sent 4.
-    shouldSucceed = clientMax 4 $ checkReqRslt $ \NormalRequestResult{..} -> do
+    -- Expect success when the max recv payload size is at least 4 bytes, and
+    -- we are sent 4.
+    shouldSucceed n = clientMax n $ checkReqRslt $ \NormalRequestResult{..} -> do
       rspCode @?= StatusOk
       rspBody @?= pay
       details @?= ""
@@ -798,7 +827,7 @@ testIdleStreams =
             -- Blocks until the client half-closes.
             void recv
             pure (mempty, StatusOk, "")
-          else void $ U.serverHandleNormalCall' s call mempty $ \_ _ ->
+          else void $ U.serverHandleNormalCall' call mempty $ \_ _ ->
             pure ("pong", mempty, StatusOk, "")
 
     client parked release c = do
@@ -990,9 +1019,6 @@ interruptedStopServer body blockedAt release = do
         release
         timeout 10000000 (wait cancelling)
 
-    waitUntil :: IO Bool -> IO ()
-    waitUntil p = p >>= \done -> unless done (threadDelay 50000 >> waitUntil p)
-
 testStopServerInterrupted :: TestTree
 testStopServerInterrupted =
   testGroup
@@ -1091,8 +1117,252 @@ testForkServerDuringStop =
       forked <- forkServer s (readMVar gate)
       when forked (forkLoop s gate)
 
+testAuthCallbacksReleased :: TestTree
+testAuthCallbacksReleased =
+  testGroup
+    "Auth callbacks are released"
+    [ testCase "Client - metadata plugin" (released clientPlugin)
+    , testCase "Server - metadata processor" (released serverProcessor)
+    ]
+  where
+    released :: (GRPC -> IORef () -> IO ()) -> Assertion
+    released use = do
+      weak <- withGRPC $ \g -> do
+        ref <- newIORef ()
+        weak <- mkWeakIORef ref (pure ())
+        use g ref
+        pure weak
+      dead <- timeout 10000000 (waitUntil (performMajorGC >> isNothing <$> deRefWeak weak))
+      assertBool "the callback is still alive" (dead == Just ())
+
+    clientPlugin :: GRPC -> IORef () -> IO ()
+    clientPlugin g ref = withClient g conf nop
+      where
+        plugin _ = ClientMetadataCreateResult mempty StatusOk "" <$ readIORef ref
+        conf =
+          stdClientConf
+            { clientSSLConfig =
+                Just (ClientSSLConfig (Just "tests/ssl/localhost.crt") Nothing (Just plugin))
+            }
+
+    serverProcessor :: GRPC -> IORef () -> IO ()
+    serverProcessor g ref = withServer g conf nop
+      where
+        processor _ _ = AuthProcessorResult mempty mempty StatusOk "" <$ readIORef ref
+        conf =
+          defServerConf
+            { sslConfig =
+                Just
+                  ( ServerSSLConfig
+                      Nothing
+                      "tests/ssl/localhost.key"
+                      "tests/ssl/localhost.crt"
+                      SslDontRequestClientCertificate
+                      (Just processor)
+                  )
+            }
+
+testBatchRepeatedOp :: TestTree
+testBatchRepeatedOp =
+  clientOnlyTest "batch with a repeated op is rejected" $ \c -> do
+    r <- U.withClientCall c "/foo" 10 $ \cc ->
+      Right . void
+        <$> runOps
+          (unsafeCC cc)
+          (clientCQ c)
+          [OpSendCloseFromClient, OpSendCloseFromClient]
+    r @?= Right (Left (GRPCIOCallError CallErrorTooManyOperations))
+
+testBatchBuildFailure :: TestTree
+testBatchBuildFailure =
+  clientOnlyTest "batch that fails to build rethrows" $ \c -> do
+    r <- try $ U.withClientCall c "/foo" 10 $ \cc ->
+      void
+        <$> runOps
+          (unsafeCC cc)
+          (clientCQ c)
+          [ OpSendInitialMetadata [("key", B.replicate 64 120)]
+          , OpSendMessage (error "boom")
+          ]
+    case r of
+      Left (ErrorCall "boom") -> pure ()
+      _ -> assertFailure ("expected the build failure to be rethrown, got: " ++ show r)
+
+testLongMetadata :: TestTree
+testLongMetadata =
+  csTest "heap-sized metadata round trip" client server (["/foo"], [], [], [])
+  where
+    rounds = 200
+
+    longMD :: ByteString -> MetadataMap
+    longMD key = [(key, B.replicate 64 120)]
+
+    clientMD = longMD "x-client-metadata-over-23-bytes"
+    serverMD = longMD "x-server-metadata-over-23-bytes"
+
+    client c = do
+      rm <- clientRegisterMethodNormal c "/foo"
+      replicateM_ rounds $
+        clientRequest c rm 10 "Hello!" clientMD >>= do
+          checkReqRslt $ \NormalRequestResult{..} -> do
+            rspCode @?= StatusOk
+            checkMD "initial metadata mismatch" serverMD initMD
+            checkMD "trailing metadata mismatch" serverMD trailMD
+
+    server s = do
+      let rm = head (normalMethods s)
+      replicateM_ rounds $ do
+        r <- serverHandleNormalCall s rm serverMD $ \c -> do
+          checkMD "request metadata mismatch" clientMD (metadata c)
+          return ("reply test", serverMD, StatusOk, "")
+        r @?= Right ()
+
+testLargePayload :: TestTree
+testLargePayload =
+  csTest "large request/response" client server (["/foo"], [], [], [])
+  where
+    request = B.pack (take (1024 * 1024) (cycle [0 .. 250]))
+    response = B.reverse request
+
+    client c = do
+      rm <- clientRegisterMethodNormal c "/foo"
+      clientRequest c rm 10 request mempty >>= do
+        checkReqRslt $ \NormalRequestResult{..} -> do
+          rspCode @?= StatusOk
+          assertBool "response body mismatch" (rspBody == response)
+
+    server s = do
+      let rm = head (normalMethods s)
+      r <- serverHandleNormalCall s rm mempty $ \c -> do
+        assertBool "request body mismatch" (payload c == request)
+        return (response, mempty, StatusOk, "")
+      r @?= Right ()
+
+testEmptyPayload :: TestTree
+testEmptyPayload =
+  csTest "empty request body" client server (["/foo"], [], [], [])
+  where
+    client :: Client -> IO ()
+    client c = do
+      rm :: RegisteredMethod 'Normal <- clientRegisterMethodNormal c "/foo"
+      clientRequest c rm 10 "" mempty >>= do
+        checkReqRslt $ \NormalRequestResult{..} -> do
+          rspCode @?= StatusOk
+          rspBody @?= ""
+
+    server :: Server -> IO ()
+    server s = do
+      let rm :: RegisteredMethod 'Normal
+          rm = head (normalMethods s)
+      r :: Either GRPCIOError () <-
+        serverHandleNormalCall s rm mempty $ \(c :: ServerCall ByteString) -> do
+          payload c @?= ""
+          return ("", mempty, StatusOk, "")
+      r @?= Right ()
+
+testMissingRequestMessage :: TestTree
+testMissingRequestMessage =
+  csTest "request without a message is rejected with INTERNAL" client server (["/foo"], [], [], [])
+  where
+    client :: Client -> IO ()
+    client c = do
+      rm :: RegisteredMethod 'Normal <- clientRegisterMethodNormal c "/foo"
+      code :: StatusCode <- sendNoMessage c rm
+      code @?= StatusInternal
+      clientRequest c rm 10 "Hello!" mempty >>= do
+        checkReqRslt $ \NormalRequestResult{..} -> rspCode @?= StatusOk
+
+    server :: Server -> IO ()
+    server s = do
+      let rm :: RegisteredMethod 'Normal
+          rm = head (normalMethods s)
+      serverHandleNormalCall s rm mempty dummyHandler >>= \case
+        Left (GRPCIOBadStatusCode StatusInternal _) -> pure ()
+        (r :: Either GRPCIOError ()) -> assertFailure ("expected an INTERNAL rejection, got: " ++ show r)
+      r :: Either GRPCIOError () <-
+        serverHandleNormalCall s rm mempty $ \(c :: ServerCall ByteString) -> do
+          payload c @?= "Hello!"
+          return ("reply", mempty, StatusOk, "")
+      r @?= Right ()
+
+testMissingRequestMessageServerStreaming :: TestTree
+testMissingRequestMessageServerStreaming =
+  csTest "server streaming request without a message is rejected with INTERNAL" client server ([], [], ["/feed"], [])
+  where
+    client :: Client -> IO ()
+    client c = do
+      rm :: RegisteredMethod 'ServerStreaming <- clientRegisterMethodServerStreaming c "/feed"
+      code :: StatusCode <- sendNoMessage c rm
+      code @?= StatusInternal
+
+    server :: Server -> IO ()
+    server s = do
+      r :: Either GRPCIOError () <-
+        serverWriter s (head (sstreamingMethods s)) mempty $
+          \(_ :: ServerCall ByteString) (_ :: StreamSend ByteString) -> pure (mempty, StatusOk, "")
+      case r of
+        Left (GRPCIOBadStatusCode StatusInternal _) -> pure ()
+        _ -> assertFailure ("expected an INTERNAL rejection, got: " ++ show r)
+
+testMissingRequestMessageUnregistered :: TestTree
+testMissingRequestMessageUnregistered =
+  csTest "unregistered request without a message is rejected with INTERNAL" client server ([], [], [], [])
+  where
+    client :: Client -> IO ()
+    client c = do
+      code <- U.withClientCall c "/foo" 10 (noMessageCall c) >>= statusOf
+      code @?= StatusInternal
+      U.clientRequest c "/foo" 10 "Hello!" mempty >>= checkReqRslt (\NormalRequestResult{..} -> rspCode @?= StatusOk)
+
+    server :: Server -> IO ()
+    server s = do
+      U.serverHandleNormalCall s mempty (\_ _ -> pure dummyResp) >>= \case
+        Left (GRPCIOBadStatusCode StatusInternal _) -> pure ()
+        r -> assertFailure ("expected an INTERNAL rejection, got: " ++ show r)
+      r <- U.serverHandleNormalCall s mempty $ \_ body -> do
+        body @?= "Hello!"
+        pure ("reply", mempty, StatusOk, "")
+      r @?= Right ()
+
+testMissingRequestMessageUnregisteredServerStreaming :: TestTree
+testMissingRequestMessageUnregisteredServerStreaming =
+  csTest "unregistered server streaming request without a message is rejected with INTERNAL" client server ([], [], [], [])
+  where
+    client :: Client -> IO ()
+    client c = do
+      code <- U.withClientCall c "/feed" 10 (noMessageCall c) >>= statusOf
+      code @?= StatusInternal
+
+    server :: Server -> IO ()
+    server s = do
+      r :: Either GRPCIOError () <-
+        U.withServerCall s $ \sc ->
+          U.serverWriter s sc mempty $ \(_ :: ServerCall ByteString) (_ :: StreamSend ByteString) ->
+            pure (mempty, StatusOk, "")
+      case r of
+        Left (GRPCIOBadStatusCode StatusInternal _) -> pure ()
+        _ -> assertFailure ("expected an INTERNAL rejection, got: " ++ show r)
+
+sendNoMessage :: Client -> RegisteredMethod mt -> IO StatusCode
+sendNoMessage c rm = withClientCall c rm 10 (noMessageCall c) >>= statusOf
+
+noMessageCall :: Client -> ClientCall -> IO (Either GRPCIOError [OpRecvResult])
+noMessageCall c cc = do
+  sent <- runOps (unsafeCC cc) (clientCQ c) [OpSendInitialMetadata mempty, OpSendCloseFromClient]
+  case sent of
+    Left e -> pure (Left e)
+    Right _ -> runOps (unsafeCC cc) (clientCQ c) [OpRecvInitialMetadata, OpRecvMessage, OpRecvStatusOnClient]
+
+statusOf :: Either GRPCIOError [OpRecvResult] -> IO StatusCode
+statusOf r = case r of
+  Right [_, _, OpRecvStatusOnClientResult _ code _] -> pure code
+  _ -> assertFailure ("unexpected result: " ++ show r)
+
 --------------------------------------------------------------------------------
 -- Utilities and helpers
+
+waitUntil :: IO Bool -> IO ()
+waitUntil p = p >>= \done -> unless done (threadDelay 50000 >> waitUntil p)
 
 is :: (Eq a, Show a, MonadIO m) => m a -> a -> m ()
 is act x = act >>= liftIO . (@?= x)

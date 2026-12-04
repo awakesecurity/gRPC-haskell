@@ -75,14 +75,18 @@ data ClientConfig = ClientConfig
   -- pseudo-header will be set to the supplied value.
   }
 
-addMetadataCreds ::
+withMetadataCreds ::
   C.ChannelCredentials ->
   Maybe C.ClientMetadataCreate ->
-  IO C.ChannelCredentials
-addMetadataCreds c Nothing = return c
-addMetadataCreds c (Just create) = do
-  callCreds <- C.createCustomCallCredentials create
-  C.compositeChannelCredentialsCreate c callCreds C.reserved
+  (C.ChannelCredentials -> IO a) ->
+  IO a
+withMetadataCreds c Nothing f = f c
+withMetadataCreds c (Just create) f =
+  C.withCustomCallCredentials create $ \callCreds ->
+    bracket
+      (C.compositeChannelCredentialsCreate c callCreds C.reserved)
+      C.channelCredentialsRelease
+      f
 
 createChannel :: ClientConfig -> C.GrpcChannelArgs -> IO C.Channel
 createChannel ClientConfig{..} chanargs =
@@ -93,17 +97,17 @@ createChannel ClientConfig{..} chanargs =
     Just (ClientSSLConfig rootCertPath Nothing plugin) ->
       do
         rootCert <- mapM B.readFile rootCertPath
-        C.withChannelCredentials rootCert Nothing Nothing $ \creds -> do
-          creds' <- addMetadataCreds creds plugin
-          C.grpcChannelCreate e creds' chanargs
+        C.withChannelCredentials rootCert Nothing Nothing $ \creds ->
+          withMetadataCreds creds plugin $ \creds' ->
+            C.grpcChannelCreate e creds' chanargs
     Just (ClientSSLConfig x (Just (ClientSSLKeyCertPair y z)) plugin) ->
       do
         rootCert <- mapM B.readFile x
         privKey <- Just <$> B.readFile y
         clientCert <- Just <$> B.readFile z
-        C.withChannelCredentials rootCert privKey clientCert $ \creds -> do
-          creds' <- addMetadataCreds creds plugin
-          C.grpcChannelCreate e creds' chanargs
+        C.withChannelCredentials rootCert privKey clientCert $ \creds ->
+          withMetadataCreds creds plugin $ \creds' ->
+            C.grpcChannelCreate e creds' chanargs
   where
     (Endpoint e) = clientServerEndpoint
 
@@ -232,16 +236,10 @@ withClientCallParent ::
   Maybe (ServerCall b) ->
   (ClientCall -> IO (Either GRPCIOError a)) ->
   IO (Either GRPCIOError a)
-withClientCallParent cl rm tm parent f =
-  bracket (clientCreateCallParent cl rm tm parent) cleanup $ \case
-    Left e -> return (Left e)
-    Right c -> f c
-  where
-    cleanup (Left _) = pure ()
-    cleanup (Right c) = do
-      debugClientCall c
-      grpcDebug "withClientCall(R): destroying."
-      destroyClientCall c
+withClientCallParent cl rm tm parent =
+  withCreatedCall
+    (clientCreateCallParent cl rm tm parent)
+    destroyClientCall
 
 data NormalRequestResult = NormalRequestResult
   { rspBody :: ByteString
@@ -489,34 +487,17 @@ clientRequestParent ::
   MetadataMap ->
   IO (Either GRPCIOError NormalRequestResult)
 clientRequestParent cl@(clientCQ -> cq) p rm tm body initMeta =
-  withClientCallParent cl rm tm p (fmap join . go)
-  where
-    go (unsafeCC -> c) =
-      -- NB: the send and receive operations below *must* be in separate
-      -- batches, or the client hangs when the server can't be reached.
-      runOps
-        c
-        cq
-        [ OpSendInitialMetadata initMeta
-        , OpSendMessage body
-        , OpSendCloseFromClient
-        ]
-        >>= \case
-          Left x -> do
-            grpcDebug "clientRequest(R) : batch error sending."
-            return $ Left x
-          Right rs ->
-            runOps
-              c
-              cq
-              [ OpRecvInitialMetadata
-              , OpRecvMessage
-              , OpRecvStatusOnClient
-              ]
-              >>= \case
-                Left x -> do
-                  grpcDebug "clientRequest(R): batch error receiving.."
-                  return $ Left x
-                Right rs' -> do
-                  grpcDebug $ "clientRequest(R): got " ++ show rs'
-                  return $ Right $ compileNormalRequestResults (rs ++ rs')
+  withClientCallParent cl rm tm p (\(unsafeCC -> c) -> normalRequest c cq initMeta body)
+
+-- NB: the send and receive operations must be in separate batches, or the
+-- client hangs when the server can't be reached.
+normalRequest ::
+  C.Call ->
+  CompletionQueue ->
+  MetadataMap ->
+  ByteString ->
+  IO (Either GRPCIOError NormalRequestResult)
+normalRequest c cq initMeta body = runExceptT $ do
+  sent <- runOps' c cq [OpSendInitialMetadata initMeta, OpSendMessage body, OpSendCloseFromClient]
+  received <- runOps' c cq [OpRecvInitialMetadata, OpRecvMessage, OpRecvStatusOnClient]
+  ExceptT (pure (compileNormalRequestResults (sent ++ received)))

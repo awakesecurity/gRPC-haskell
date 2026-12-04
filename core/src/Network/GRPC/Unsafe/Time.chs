@@ -1,7 +1,7 @@
 module Network.GRPC.Unsafe.Time where
 
-import Control.Exception (bracket)
 import Control.Monad
+import Foreign.Marshal.Alloc (alloca)
 import Foreign.Storable
 import System.Clock
 
@@ -25,28 +25,26 @@ instance Storable CTimeSpec where
 
 {#enum gpr_clock_type as ClockType {underscoreToCase} deriving (Eq) #}
 
--- | A pointer to a CTimeSpec. Must be destroyed manually with
--- 'timespecDestroy'.
+-- | A pointer to a CTimeSpec.
 {#pointer *gpr_timespec as CTimeSpecPtr -> CTimeSpec #}
 
-{#fun unsafe timespec_destroy as ^ {`CTimeSpecPtr'} -> `()'#}
-
--- | Get the current time for the given 'ClockType'. Warning: 'GprTimespan' will
--- cause a crash. Probably only need to use GprClockMonotonic, which returns 0.
-{#fun gpr_now_ as ^ {`ClockType'} -> `CTimeSpecPtr'#}
+-- | Write the current time for the given 'ClockType' to the given pointer.
+-- Warning: 'GprTimespan' will cause a crash. Probably only need to use
+-- GprClockMonotonic, which returns 0.
+{#fun gpr_now_ as ^ {`ClockType', `CTimeSpecPtr'} -> `()'#}
 
 {#fun gpr_time_to_millis_ as ^ {`CTimeSpecPtr'} -> `Int'#}
 
--- | Returns a GprClockMonotonic representing a deadline n seconds in the
--- future.
-{#fun seconds_to_deadline as ^ {`Int'} -> `CTimeSpecPtr'#}
+-- | Write a GprClockMonotonic representing a deadline n seconds in the
+-- future to the given pointer.
+{#fun seconds_to_deadline as ^ {`Int', `CTimeSpecPtr'} -> `()'#}
 
 withDeadlineSeconds :: Int -> (CTimeSpecPtr -> IO a) -> IO a
-withDeadlineSeconds i = bracket (secondsToDeadline i) timespecDestroy
+withDeadlineSeconds i f = alloca $ \p -> secondsToDeadline i p >> f p
 
--- | Returns a GprClockMonotonic representing an infinitely distant deadline.
--- wraps gpr_inf_future in the gRPC library.
-{#fun unsafe infinite_deadline as ^ {} -> `CTimeSpecPtr'#}
+-- | Write a GprClockMonotonic representing an infinitely distant deadline to
+-- the given pointer. wraps gpr_inf_future in the gRPC library.
+{#fun unsafe infinite_deadline as ^ {`CTimeSpecPtr'} -> `()'#}
 
 withInfiniteDeadline :: (CTimeSpecPtr -> IO a) -> IO a
-withInfiniteDeadline = bracket infiniteDeadline timespecDestroy
+withInfiniteDeadline f = alloca $ \p -> infiniteDeadline p >> f p

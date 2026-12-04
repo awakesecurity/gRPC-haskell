@@ -30,6 +30,7 @@ import Control.Exception (
   try,
  )
 import Control.Monad
+import Foreign.Marshal.Alloc (alloca)
 import Foreign.Ptr (Ptr, nullPtr)
 import Foreign.StablePtr (
   StablePtr,
@@ -42,6 +43,7 @@ import Foreign.StablePtr (
 import Foreign.Storable (peek)
 import Network.GRPC.LowLevel.GRPC
 import qualified Network.GRPC.Unsafe as C
+import qualified Network.GRPC.Unsafe.Op as C
 import qualified Network.GRPC.Unsafe.Time as C
 
 --------------------------------------------------------------------------------
@@ -264,18 +266,18 @@ requestCall scq request build =
     C.requestCallDestroy
     (\rc ev -> cancelArrived ev =<< C.requestCallGetCall rc)
     (\rc tag -> throwIfCallError <$> request rc tag)
-    (\rc -> build rc `onException` (cancelCall =<< C.requestCallGetCall rc))
+    (\rc -> build rc `onException` (cancelCallWith C.StatusCancelled "" =<< C.requestCallGetCall rc))
 
 abandonFailed :: SomeException -> IO ()
 abandonFailed e = grpcDebug ("dispatcher: abandon threw: " ++ show e)
 
 cancelArrived :: C.Event -> Ptr C.Call -> IO ()
-cancelArrived ev call = when (isEventSuccessful ev) (cancelCall call)
+cancelArrived ev call = when (isEventSuccessful ev) (cancelCallWith C.StatusCancelled "" call)
 
-cancelCall :: Ptr C.Call -> IO ()
-cancelCall call = do
+cancelCallWith :: C.StatusCode -> String -> Ptr C.Call -> IO ()
+cancelCallWith code details call = do
   c <- peek call
-  C.grpcCallCancel c C.reserved
+  C.grpcCallCancelWithStatus c code details C.reserved
   C.grpcCallUnref c
 
 -- | Translate 'C.Event' to an error. The caller is responsible for ensuring
@@ -317,14 +319,15 @@ startDispatcher cq = async (supervise `finally` release)
 -- shuts down. If the waiter has already given up, its abandon handler runs
 -- here instead, with exceptions logged so they cannot stop delivery.
 dispatcher :: C.CompletionQueue -> IO ()
-dispatcher cq = C.withInfiniteDeadline loop
+dispatcher cq = C.withInfiniteDeadline (alloca . loop)
   where
-    loop :: C.CTimeSpecPtr -> IO ()
-    loop deadline = do
-      ev <- C.grpcCompletionQueueNext cq deadline C.reserved
+    loop :: C.CTimeSpecPtr -> Ptr C.Event -> IO ()
+    loop deadline evPtr = do
+      C.grpcCompletionQueueNext cq deadline C.reserved evPtr
+      ev <- peek evPtr
       case C.eventCompletionType ev of
         C.QueueShutdown -> return ()
-        C.QueueTimeout -> loop deadline
+        C.QueueTimeout -> loop deadline evPtr
         C.OpComplete -> do
           let C.Tag p = C.eventTag ev
           unless (p == nullPtr) $ do
@@ -336,7 +339,7 @@ dispatcher cq = C.withInfiniteDeadline loop
               Just (Left abandon) -> abandon ev `catch` abandonFailed
               _ -> pure ()
           grpcDebug $ "dispatcher: delivered " ++ show ev
-          loop deadline
+          loop deadline evPtr
 
 -- | Shut down the queue and wait up to 5 seconds for the dispatcher to drain
 -- it, returning 'GRPCIOShutdownFailure' if it does not. New operations are

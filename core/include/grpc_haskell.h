@@ -6,7 +6,6 @@
 #include <grpc/impl/codegen/slice.h>
 #include <grpc/support/time.h>
 #include <grpc/byte_buffer.h>
-#include <grpc/byte_buffer_reader.h>
 
 // Some imports have been moved to credentials.h in grpc 1.64
 // See: https://github.com/grpc/grpc/pull/36216
@@ -16,9 +15,9 @@
 #  endif
 #endif
 
-grpc_event *grpc_completion_queue_next_(grpc_completion_queue *cq,
-                                       gpr_timespec *deadline,
-                                       void *reserved);
+void grpc_completion_queue_next_(grpc_completion_queue *cq,
+                                 gpr_timespec *deadline,
+                                 void *reserved, grpc_event *out);
 
 grpc_call *grpc_channel_create_call_(grpc_channel *channel,
                                      grpc_call *parent_call,
@@ -27,85 +26,74 @@ grpc_call *grpc_channel_create_call_(grpc_channel *channel,
                                      const char *method, const char *host,
                                      gpr_timespec *deadline, void *reserved);
 
-grpc_slice* grpc_slice_malloc_(size_t len);
-
 size_t grpc_slice_length_(grpc_slice *slice);
 
 uint8_t *grpc_slice_start_(grpc_slice *slice);
 
-grpc_slice* grpc_slice_from_copied_buffer_(const char *source, size_t len);
+void gpr_now_(gpr_clock_type t, gpr_timespec *out);
 
-void free_slice(grpc_slice *slice);
+int64_t gpr_time_to_millis_(gpr_timespec* t);
 
-grpc_byte_buffer **create_receiving_byte_buffer(void);
+void seconds_to_deadline(int64_t seconds, gpr_timespec *out);
 
-void destroy_receiving_byte_buffer(grpc_byte_buffer **bb);
-
-grpc_byte_buffer_reader *byte_buffer_reader_create(grpc_byte_buffer *buffer);
-
-void byte_buffer_reader_destroy(grpc_byte_buffer_reader *reader);
-
-grpc_slice* grpc_byte_buffer_reader_readall_(grpc_byte_buffer_reader *reader);
-
-void timespec_destroy(gpr_timespec* t);
-
-gpr_timespec* gpr_now_(gpr_clock_type t);
-
-int32_t gpr_time_to_millis_(gpr_timespec* t);
-
-gpr_timespec* seconds_to_deadline(int64_t seconds);
-
-gpr_timespec* infinite_deadline(void);
-
-grpc_metadata_array** metadata_array_create(void);
-
-void metadata_array_destroy(grpc_metadata_array **arr);
+void infinite_deadline(gpr_timespec *out);
 
 grpc_metadata* metadata_alloc(size_t n);
 
-void metadata_free(grpc_metadata* m);
+void metadata_free(grpc_metadata* m, size_t n);
 
-void set_metadata_key_val(char *key, char *val, size_t val_len,
-                          grpc_metadata *arr, size_t i);
+void set_metadata_key_val(
+  char *key,
+  size_t key_len,
+  char *val,
+  size_t val_len,
+  grpc_metadata *arr,
+  size_t i
+);
 
 grpc_slice* get_metadata_key(grpc_metadata *arr, size_t i);
 
 grpc_slice* get_metadata_val(grpc_metadata *arr, size_t i);
 
-grpc_op* op_array_create(size_t n);
+typedef struct grpc_haskell_batch grpc_haskell_batch;
 
-void op_array_destroy(grpc_op* op_array, size_t n);
+grpc_haskell_batch* batch_create(size_t n_metadata);
 
-void op_send_initial_metadata(grpc_op *op_array, size_t i,
-                              grpc_metadata *arr, size_t n_metadata);
+void batch_destroy(grpc_haskell_batch* b);
 
-void op_send_message(grpc_op *op_array, size_t i,
-                     grpc_byte_buffer *payload);
+grpc_metadata* batch_send_initial_metadata(grpc_haskell_batch* b, size_t n);
 
-void op_send_close_client(grpc_op *op_array, size_t i);
+void batch_send_message(grpc_haskell_batch* b, const char *data, size_t len);
 
-void op_recv_initial_metadata(grpc_op *op_array, size_t i,
-                              grpc_metadata_array** arr);
+void batch_send_close_from_client(grpc_haskell_batch* b);
 
-void op_recv_message(grpc_op *op_array, size_t i,
-                     grpc_byte_buffer **payload_recv);
+grpc_metadata* batch_send_status_from_server(grpc_haskell_batch* b, size_t n,
+                                             grpc_status_code status,
+                                             const char *details, size_t len);
 
-void op_recv_status_client(grpc_op *op_array, size_t i,
-                          grpc_metadata_array** arr,
-                          grpc_status_code* status,
-                          grpc_slice* details);
+void batch_recv_initial_metadata(grpc_haskell_batch* b);
 
-void op_recv_close_server(grpc_op *op_array, size_t i, int *was_cancelled);
+void batch_recv_message(grpc_haskell_batch* b);
 
-void op_send_status_server(grpc_op *op_array, size_t i,
-                           size_t metadata_count, grpc_metadata* m,
-                           grpc_status_code status, grpc_slice *details);
+void batch_recv_status_on_client(grpc_haskell_batch* b);
 
-grpc_status_code* create_status_code_ptr(void);
+void batch_recv_close_on_server(grpc_haskell_batch* b);
 
-grpc_status_code deref_status_code_ptr(grpc_status_code* p);
+grpc_metadata_array* batch_get_recv_initial_metadata(grpc_haskell_batch* b);
 
-void destroy_status_code_ptr(grpc_status_code* p);
+long batch_recv_message_length(grpc_haskell_batch* b);
+
+int batch_recv_message_copy(grpc_haskell_batch* b, char *dest);
+
+grpc_metadata_array* batch_get_recv_trailing_metadata(grpc_haskell_batch* b);
+
+grpc_status_code batch_get_recv_status(grpc_haskell_batch* b);
+
+grpc_slice* batch_get_recv_status_details(grpc_haskell_batch* b);
+
+int batch_get_recv_cancelled(grpc_haskell_batch* b);
+
+grpc_call_error batch_start(grpc_call* call, grpc_haskell_batch* b, void *tag);
 
 typedef struct grpc_haskell_request_call grpc_haskell_request_call;
 
@@ -120,6 +108,10 @@ gpr_timespec* request_call_get_deadline(grpc_haskell_request_call* rc);
 grpc_metadata_array* request_call_get_metadata(grpc_haskell_request_call* rc);
 
 grpc_byte_buffer** request_call_get_payload(grpc_haskell_request_call* rc);
+
+long request_call_payload_length(grpc_haskell_request_call* rc);
+
+int request_call_payload_copy(grpc_haskell_request_call* rc, char *dest);
 
 grpc_call_details* request_call_get_details(grpc_haskell_request_call* rc);
 
@@ -154,18 +146,14 @@ enum supported_arg_key {
   max_metadata_size_key,
 };
 
-grpc_arg* create_arg_array(size_t n);
-
 void create_string_arg(grpc_arg* args, size_t i,
                        enum supported_arg_key key, char* value);
 
 void create_int_arg(grpc_arg* args, size_t i,
                     enum supported_arg_key key, int value);
 
-void destroy_arg_array(grpc_arg* args, size_t n);
-
-grpc_auth_property_iterator* grpc_auth_context_property_iterator_(
-  const grpc_auth_context* ctx);
+void grpc_auth_context_property_iterator_(
+  const grpc_auth_context* ctx, grpc_auth_property_iterator* out);
 
 grpc_server_credentials* ssl_server_credentials_create_internal(
   const char* pem_root_certs, const char* pem_key, const char* pem_cert,
@@ -174,25 +162,26 @@ grpc_server_credentials* ssl_server_credentials_create_internal(
 grpc_channel_credentials* grpc_ssl_credentials_create_internal(
   const char* pem_root_certs, const char* pem_key, const char* pem_cert);
 
-void grpc_server_credentials_set_auth_metadata_processor_(
-  grpc_server_credentials* creds, grpc_auth_metadata_processor* p);
+//type of the Haskell callback that we use to process auth metadata on the
+//server
+typedef void haskell_auth_process(void *state, grpc_auth_context *context,
+                                  const grpc_metadata *md, size_t num_md,
+                                  grpc_process_auth_metadata_done_cb cb,
+                                  void *user_data);
 
-//packs a Haskell server-side auth processor function pointer into the
-//appropriate struct expected by gRPC.
-grpc_auth_metadata_processor* mk_auth_metadata_processor(
-  void (*process)(void *state, grpc_auth_context *context,
-                  const grpc_metadata *md, size_t num_md,
-                  grpc_process_auth_metadata_done_cb cb, void *user_data));
-
-grpc_call_credentials* grpc_metadata_credentials_create_from_plugin_(
-  grpc_metadata_credentials_plugin* plugin);
+//sets the given Haskell callback as the auth metadata processor of the
+//credentials, which free the callback when they are destroyed.
+void server_credentials_set_auth_metadata_processor(
+  grpc_server_credentials* creds, haskell_auth_process* process);
 
 //type of the Haskell callback that we use to create auth metadata on the client
 typedef void haskell_get_metadata(grpc_auth_metadata_context*,
                                   grpc_credentials_plugin_metadata_cb,
                                   void*);
 
-grpc_metadata_credentials_plugin* mk_metadata_client_plugin(
+//creates call credentials from the given Haskell callback, which free the
+//callback when they are destroyed.
+grpc_call_credentials* metadata_credentials_create_from_plugin(
   haskell_get_metadata* f);
 
 #endif //GRPC_HASKELL

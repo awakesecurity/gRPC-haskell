@@ -5,6 +5,7 @@ module GeneratedTests where
 import Test.Tasty
 import Test.Tasty.HUnit (assertEqual, testCase, (@?=))
 
+import Control.Exception (finally)
 import Data.String
 import Proto3.Suite.Haskell.Parser (Logger)
 import Proto3.Suite.DotProto.Generate
@@ -21,10 +22,7 @@ generatedTests logger =
     ]
 
 testServerGeneration :: Logger -> TestTree
-testServerGeneration logger = testCase "server generation" $ do
-  mktree hsTmpDir
-  mktree pyTmpDir
-
+testServerGeneration logger = testCase "server generation" $ withTempDirs $ do
   let args =
         CompileArgs
           { includeDir = ["tests"]
@@ -57,14 +55,8 @@ testServerGeneration logger = testCase "server generation" $ do
       serverExitCode @?= ExitSuccess
       clientExitCode @?= ExitSuccess
 
-  rmtree hsTmpDir
-  rmtree pyTmpDir
-
 testClientGeneration :: Logger -> TestTree
-testClientGeneration logger = testCase "client generation" $ do
-  mktree hsTmpDir
-  mktree pyTmpDir
-
+testClientGeneration logger = testCase "client generation" $ withTempDirs $ do
   let args =
         CompileArgs
           { includeDir = ["tests"]
@@ -97,8 +89,11 @@ testClientGeneration logger = testCase "client generation" $ do
       assertEqual "Server exit code" serverExitCode ExitSuccess
       assertEqual "Client exit code" clientExitCode ExitSuccess
 
-  rmtree hsTmpDir
-  rmtree pyTmpDir
+withTempDirs :: IO a -> IO a
+withTempDirs act = do
+  mktree hsTmpDir
+  mktree pyTmpDir
+  act `finally` (rmtree hsTmpDir >> rmtree pyTmpDir)
 
 hsTmpDir, pyTmpDir :: (IsString a) => a
 hsTmpDir = "tests/tmp"
