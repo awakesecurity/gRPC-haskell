@@ -46,11 +46,6 @@ import Language.Haskell.TH.Syntax (Lift)
 
 --------------------------------------------------------------------------------
 
-{#enum
-  grpc_op_type as OpType {underscoreToCase}
-    deriving (Eq, Show)
-  #}
-
 -- NOTE: We don't alloc the space for the enum in Haskell because enum size is
 -- implementation-dependent. See:
 -- http://stackoverflow.com/questions/1113855/is-the-sizeofenum-sizeofint-always
@@ -80,10 +75,6 @@ deriving instance Show OpArray
 -- function.
 {#fun unsafe op_send_initial_metadata as ^
   {`OpArray', `Int', `MetadataKeyValPtr', `Int'} -> `()'#}
-
--- | Creates an op of type GRPC_OP_SEND_INITIAL_METADATA at the specified
--- index of the given 'OpArray'. The op will contain no metadata.
-{#fun unsafe op_send_initial_metadata_empty as ^ {`OpArray', `Int'} -> `()'#}
 
 -- | Creates an op of type GRPC_OP_SEND_MESSAGE at the specified index of
 -- the given 'OpArray'. The given 'ByteBuffer' is

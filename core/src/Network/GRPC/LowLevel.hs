@@ -1,5 +1,3 @@
-{-# LANGUAGE RecordWildCards #-}
-
 -- | Low-level safe interface to gRPC. By "safe", we mean:
 -- 1. all gRPC objects are guaranteed to be cleaned up correctly.
 -- 2. all functions are thread-safe.

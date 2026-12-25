@@ -13,7 +13,7 @@ import qualified Data.Map as M
 import Foreign.Marshal.Alloc
 import Foreign.Storable
 import GHC.Exts
-import Network.GRPC.LowLevel.GRPC (MetadataMap (..), threadDelaySecs)
+import Network.GRPC.LowLevel.GRPC (MetadataMap (..))
 import qualified Network.GRPC.LowLevel.GRPC.MetadataMap as MD
 import Network.GRPC.Unsafe
 import Network.GRPC.Unsafe.ByteBuffer
@@ -265,13 +265,5 @@ testCreateDestroyServerCreds =
     $ const
     $ return ()
 
-assertCqEventComplete :: Event -> IO ()
-assertCqEventComplete e = do
-  eventCompletionType e @?= OpComplete
-  eventSuccess e @?= True
-
 grpc :: IO a -> IO ()
 grpc = bracket_ grpcInit grpcShutdownBlocking . void
-
-_nowarnUnused :: a
-_nowarnUnused = assertCqEventComplete `undefined` threadDelaySecs

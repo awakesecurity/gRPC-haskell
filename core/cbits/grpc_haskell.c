@@ -52,22 +52,11 @@ uint8_t *grpc_slice_start_(grpc_slice *slice){
   return GRPC_SLICE_START_PTR(*slice);
 }
 
-
-grpc_slice* grpc_slice_from_copied_string_(const char* source){
-  grpc_slice* retval = malloc(sizeof(grpc_slice));
-  *retval = grpc_slice_from_copied_string(source);
-  return retval;
-}
-
 grpc_slice* grpc_slice_from_copied_buffer_(const char *source, size_t len){
   grpc_slice* retval = malloc(sizeof(grpc_slice));
   //note: 'grpc_slice_from_copied_string' handles allocating space for 'source'.
   *retval = grpc_slice_from_copied_buffer(source, len);
   return retval;
-}
-
-void grpc_slice_unref_(grpc_slice* slice){
-  grpc_slice_unref(*slice);
 }
 
 void free_slice(grpc_slice *slice){
@@ -107,12 +96,6 @@ void timespec_destroy(gpr_timespec* t){
   grpc_haskell_free("timespec_destroy", t);
 }
 
-gpr_timespec* gpr_inf_future_(gpr_clock_type t){
-  gpr_timespec *retval = malloc(sizeof(gpr_timespec));
-  *retval = gpr_inf_future(t);
-  return retval;
-}
-
 gpr_timespec* gpr_now_(gpr_clock_type t){
   gpr_timespec *retval = malloc(sizeof(gpr_timespec));
   *retval = gpr_now(t);
@@ -130,22 +113,9 @@ gpr_timespec* seconds_to_deadline(int64_t seconds){
   return retval;
 }
 
-gpr_timespec* millis_to_deadline(int64_t millis){
-  gpr_timespec *retval = malloc(sizeof(gpr_timespec));
-  *retval = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC),
-                         gpr_time_from_micros(millis * 1e3, GPR_TIMESPAN));
-  return retval;
-}
-
 gpr_timespec* infinite_deadline(void){
   gpr_timespec *retval = malloc(sizeof(gpr_timespec));
   *retval = gpr_inf_future(GPR_CLOCK_MONOTONIC);
-  return retval;
-}
-
-gpr_timespec* convert_clock_type(gpr_timespec *t, gpr_clock_type to){
-  gpr_timespec *retval = malloc(sizeof(gpr_timespec));
-  *retval = gpr_convert_clock_type(*t, to);
   return retval;
 }
 
@@ -213,15 +183,6 @@ void op_send_initial_metadata(grpc_op *op_array, size_t i,
   op->op = GRPC_OP_SEND_INITIAL_METADATA;
   op->data.send_initial_metadata.count = n_metadata;
   op->data.send_initial_metadata.metadata = arr;
-  op->flags = 0;
-  op->reserved = NULL;
-}
-
-void op_send_initial_metadata_empty(grpc_op *op_array, size_t i){
-  grpc_op *op = op_array + i;
-  op->op = GRPC_OP_SEND_INITIAL_METADATA;
-  op->data.send_initial_metadata.count = 0;
-  op->data.send_initial_metadata.metadata = malloc(0*sizeof(grpc_metadata));
   op->flags = 0;
   op->reserved = NULL;
 }
@@ -310,17 +271,6 @@ void destroy_status_code_ptr(grpc_status_code* p){
   grpc_haskell_free("destroy_status_code_ptr", p);
 }
 
-grpc_call_details* create_call_details(void){
-  grpc_call_details* retval = malloc(sizeof(grpc_call_details));
-  grpc_call_details_init(retval);
-  return retval;
-}
-
-void destroy_call_details(grpc_call_details* cd){
-  grpc_call_details_destroy(cd);
-  grpc_haskell_free("destroy_call_details", cd);
-}
-
 struct grpc_haskell_request_call {
   grpc_call *call;
   gpr_timespec deadline;
@@ -366,36 +316,12 @@ grpc_call_details* request_call_get_details(grpc_haskell_request_call* rc){
   return &rc->details;
 }
 
-void grpc_channel_watch_connectivity_state_(grpc_channel *channel,
-                                            grpc_connectivity_state
-                                            last_observed_state,
-                                            gpr_timespec* deadline,
-                                            grpc_completion_queue *cq,
-                                            void *tag){
-  grpc_channel_watch_connectivity_state(channel, last_observed_state, *deadline,
-                                        cq, tag);
-}
-
 grpc_metadata* metadata_array_get_metadata(grpc_metadata_array* arr){
   return arr->metadata;
 }
 
-void metadata_array_set_metadata(grpc_metadata_array* arr, grpc_metadata* meta){
-  arr->metadata = meta;
-  //NOTE: we assume count == capacity because that's how the 'createMetadata'
-  //Haskell function works. It isn't safe to call this function if the
-  //metadata was created in some other way.
-  size_t n = sizeof(meta);
-  arr->count = n;
-  arr->capacity = n;
-}
-
 size_t metadata_array_get_count(grpc_metadata_array* arr){
   return arr->count;
-}
-
-size_t metadata_array_get_capacity(grpc_metadata_array* arr){
-  return arr->capacity;
 }
 
 grpc_call* grpc_channel_create_registered_call_(

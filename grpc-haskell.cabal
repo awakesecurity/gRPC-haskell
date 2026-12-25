@@ -32,7 +32,6 @@ library
     , proto3-suite >=0.4.3
     , proto3-wire >=1.2.2
     , grpc-haskell-core >=0.6.0
-    , async >=2.1 && <2.3
     , managed >= 1.0.5
 
   exposed-modules:
@@ -54,15 +53,10 @@ executable hellos-server
   if flag(with-examples)
     build-depends:
       base >=4.8 && <5.0
-      , async
-      , bytestring >= 0.10 && <0.13
-      , containers >=0.5 && <0.8
       , grpc-haskell
       , grpc-haskell-core >=0.2.0
       , proto3-suite
-      , proto3-wire
       , text
-      , transformers
   else
     buildable: False
   default-language: Haskell2010
@@ -76,13 +70,9 @@ executable hellos-client
       base >=4.8 && <5.0
       , async
       , bytestring >= 0.10 && <0.13
-      , containers >=0.5 && <0.8
-      , grpc-haskell
       , grpc-haskell-core >=0.2.0
       , proto3-suite
-      , proto3-wire
       , text
-      , transformers
   else
     buildable: False
   default-language: Haskell2010
@@ -94,12 +84,10 @@ executable echo-server
   if flag(with-examples)
     build-depends:
       base >=4.8 && <5.0
-      , async
       , bytestring >= 0.10 && <0.13
       , containers >=0.5 && <0.8
       , deepseq
       , grpc-haskell
-      , grpc-haskell-core >=0.2.0
       , optparse-generic
       , proto3-suite
       , proto3-wire
@@ -119,13 +107,10 @@ executable arithmetic-server
   if flag(with-examples)
     build-depends:
       base >=4.8 && <5.0
-      , async
       , bytestring >= 0.10 && <0.13
       , containers >=0.5 && <0.8
       , deepseq
       , grpc-haskell
-      , grpc-haskell-core >=0.2.0
-      , optparse-generic
       , proto3-suite
       , proto3-wire
       , text
@@ -143,13 +128,10 @@ executable arithmetic-client
   if flag(with-examples)
     build-depends:
       base >=4.8 && <5.0
-      , async
       , bytestring >= 0.10 && <0.13
       , containers >=0.5 && <0.8
       , deepseq
       , grpc-haskell
-      , grpc-haskell-core >=0.2.0
-      , optparse-generic
       , proto3-suite
       , proto3-wire
       , text
@@ -167,7 +149,6 @@ executable echo-client
   if flag(with-examples)
     build-depends:
       base >=4.8 && <5.0
-      , async
       , bytestring >= 0.10 && <0.13
       , containers >=0.5 && <0.8
       , deepseq
@@ -177,7 +158,6 @@ executable echo-client
       , proto3-suite
       , proto3-wire
       , text
-      , random
       , vector
     other-modules:
       Echo
@@ -191,23 +171,10 @@ executable echo-client
 test-suite tests
   build-depends:
       base >=4.8 && <5.0
-    , bytestring >= 0.10 && <0.13
-    , unix
-    , time
-    , async
     , tasty >= 0.11
     , tasty-hunit >= 0.9
-    , tasty-quickcheck >= 0.8.4
-    , containers >=0.5 && <0.8
-    , managed >= 1.0.0 && < 1.1
-    , pipes >=4.1 && <=4.4
     , proto3-suite
-    , transformers
-    , safe
-    , clock >=0.6.0 && <0.9
     , turtle >= 1.2.0
-    , text
-    , QuickCheck >=2.10 && <3.0
   other-modules:
     GeneratedTests
   default-language:     Haskell2010

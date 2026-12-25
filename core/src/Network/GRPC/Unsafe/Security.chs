@@ -100,13 +100,6 @@ authMetadataContextMarshal p =
 
 -- * Auth Contexts
 
--- | If used, the 'AuthContext' must be released with 'AuthContextRelease'.
-{#fun unsafe call_auth_context as ^
-  {`Call'} -> `AuthContext'#}
-
-{#fun unsafe auth_context_release as ^
-  {`AuthContext'} -> `()'#}
-
 {#fun unsafe auth_context_add_cstring_property as addAuthProperty'
   {`AuthContext',
    useAsCString* `ByteString',
@@ -118,26 +111,6 @@ addAuthProperty :: AuthContext -> AuthProperty -> IO ()
 addAuthProperty ctx prop =
   addAuthProperty' ctx (authPropName prop) (authPropValue prop)
 
-{-
-TODO: The functions for getting and setting peer identities cause
-unpredictable crashes when used in conjunction with other, more general
-auth property getter/setter functions. If we end needing these, we should
-investigate further.
-
-coercePack :: Ptr a -> IO ByteString
-coercePack = packCString . coerce
-
-{#fun unsafe grpc_auth_context_peer_identity_property_name
-  as getPeerIdentityPropertyName
-  {`AuthContext'} -> `ByteString' coercePack* #}
-
-{#fun unsafe auth_context_set_peer_identity_property_name
-  as setPeerIdentity
-  {`AuthContext', useAsCString* `ByteString'} -> `()'#}
-
-{#fun unsafe auth_context_peer_identity as getPeerIdentity
-  {`AuthContext'} -> `ByteString' coercePack* #}
--}
 -- * Property Iteration
 
 {#fun unsafe auth_context_property_iterator_ as ^
@@ -199,18 +172,6 @@ withChannelCredentials x y z = bracket (sslChannelCredentialsCreate x y z)
 
 withInsecureChannelCredentials :: (ChannelCredentials -> IO a) -> IO a
 withInsecureChannelCredentials = bracket insecureCredentialsCreate channelCredentialsRelease
-
--- * Call Credentials
-
-{#fun call_set_credentials as ^
-  {`Call', `CallCredentials'} -> `CallError'#}
-
-{#fun unsafe call_credentials_release as ^
-  {`CallCredentials'} -> `()'#}
-
-{#fun unsafe composite_call_credentials_create as ^
-  {`CallCredentials', `CallCredentials', unReserved `Reserved'}
-  -> `CallCredentials'#}
 
 -- * Server Credentials
 

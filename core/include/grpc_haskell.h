@@ -33,8 +33,6 @@ size_t grpc_slice_length_(grpc_slice *slice);
 
 uint8_t *grpc_slice_start_(grpc_slice *slice);
 
-grpc_slice* grpc_slice_from_copied_string_(const char* source);
-
 grpc_slice* grpc_slice_from_copied_buffer_(const char *source, size_t len);
 
 void free_slice(grpc_slice *slice);
@@ -51,19 +49,13 @@ grpc_slice* grpc_byte_buffer_reader_readall_(grpc_byte_buffer_reader *reader);
 
 void timespec_destroy(gpr_timespec* t);
 
-gpr_timespec* gpr_inf_future_(gpr_clock_type t);
-
 gpr_timespec* gpr_now_(gpr_clock_type t);
 
 int32_t gpr_time_to_millis_(gpr_timespec* t);
 
 gpr_timespec* seconds_to_deadline(int64_t seconds);
 
-gpr_timespec* millis_to_deadline(int64_t millis);
-
 gpr_timespec* infinite_deadline(void);
-
-gpr_timespec* convert_clock_type(gpr_timespec *t, gpr_clock_type to);
 
 grpc_metadata_array** metadata_array_create(void);
 
@@ -86,8 +78,6 @@ void op_array_destroy(grpc_op* op_array, size_t n);
 
 void op_send_initial_metadata(grpc_op *op_array, size_t i,
                               grpc_metadata *arr, size_t n_metadata);
-
-void op_send_initial_metadata_empty(grpc_op *op_array, size_t i);
 
 void op_send_message(grpc_op *op_array, size_t i,
                      grpc_byte_buffer *payload);
@@ -117,10 +107,6 @@ grpc_status_code deref_status_code_ptr(grpc_status_code* p);
 
 void destroy_status_code_ptr(grpc_status_code* p);
 
-grpc_call_details* create_call_details(void);
-
-void destroy_call_details(grpc_call_details* cd);
-
 typedef struct grpc_haskell_request_call grpc_haskell_request_call;
 
 grpc_haskell_request_call* request_call_create(void);
@@ -137,20 +123,9 @@ grpc_byte_buffer** request_call_get_payload(grpc_haskell_request_call* rc);
 
 grpc_call_details* request_call_get_details(grpc_haskell_request_call* rc);
 
-void grpc_channel_watch_connectivity_state_(grpc_channel *channel,
-                                            grpc_connectivity_state
-                                            last_observed_state,
-                                            gpr_timespec* deadline,
-                                            grpc_completion_queue *cq,
-                                            void *tag);
-
 grpc_metadata* metadata_array_get_metadata(grpc_metadata_array* arr);
 
-void metadata_array_set_metadata(grpc_metadata_array* arr, grpc_metadata* meta);
-
 size_t metadata_array_get_count(grpc_metadata_array* arr);
-
-size_t metadata_array_get_capacity(grpc_metadata_array* arr);
 
 grpc_call* grpc_channel_create_registered_call_(
   grpc_channel *channel, grpc_call *parent_call, uint32_t propagation_mask,
@@ -211,11 +186,6 @@ grpc_auth_metadata_processor* mk_auth_metadata_processor(
 
 grpc_call_credentials* grpc_metadata_credentials_create_from_plugin_(
   grpc_metadata_credentials_plugin* plugin);
-
-//type of the callback used to create auth metadata on the client
-typedef void (*get_metadata)
-       (void *state, grpc_auth_metadata_context context,
-        grpc_credentials_plugin_metadata_cb cb, void *user_data);
 
 //type of the Haskell callback that we use to create auth metadata on the client
 typedef void haskell_get_metadata(grpc_auth_metadata_context*,

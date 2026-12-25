@@ -10,7 +10,6 @@ module Network.GRPC.Unsafe.ByteBuffer where
 #include <grpc_haskell.h>
 
 {#import Network.GRPC.Unsafe.Slice#}
-{#import Network.GRPC.Unsafe.ChannelArgs#}
 import Control.Exception (bracket)
 import qualified Data.ByteString as B
 import Foreign.Ptr
@@ -45,20 +44,9 @@ instance Storable ByteBuffer where
 
 {#fun unsafe destroy_receiving_byte_buffer as ^ {id `Ptr ByteBuffer'} -> `()'#}
 
-withByteBufferPtr :: (Ptr ByteBuffer -> IO a) -> IO a
-withByteBufferPtr
-  = bracket createReceivingByteBuffer destroyReceivingByteBuffer
-
 -- | Takes an array of slices and the length of the array and returns a
 -- 'ByteBuffer'.
 {#fun grpc_raw_byte_buffer_create as ^ {`Slice', `CULong'} -> `ByteBuffer'#}
-
-{#fun grpc_raw_compressed_byte_buffer_create as ^
-  {`Slice', `CULong', `CompressionAlgorithm'} -> `ByteBuffer'#}
-
-{#fun unsafe grpc_byte_buffer_copy as ^ {`ByteBuffer'} -> `ByteBuffer'#}
-
-{#fun unsafe grpc_byte_buffer_length as ^ {`ByteBuffer'} -> `CULong'#}
 
 {#fun unsafe grpc_byte_buffer_destroy as ^ {`ByteBuffer'} -> `()'#}
 
@@ -66,25 +54,13 @@ withByteBufferPtr
 
 {#fun unsafe byte_buffer_reader_destroy as ^ {`ByteBufferReader'} -> `()'#}
 
-{#fun grpc_byte_buffer_reader_next as ^
-  {`ByteBufferReader', `Slice'} -> `CInt'#}
-
 -- | Returns a 'Slice' containing the entire contents of the 'ByteBuffer' being
 -- read by the given 'ByteBufferReader'.
 {#fun unsafe grpc_byte_buffer_reader_readall_ as ^ {`ByteBufferReader'} -> `Slice'#}
 
-{#fun unsafe grpc_raw_byte_buffer_from_reader as ^
-  {`ByteBufferReader'} -> `ByteBuffer'#}
-
-withByteStringAsByteBuffer :: B.ByteString -> (ByteBuffer -> IO a) -> IO a
-withByteStringAsByteBuffer bs f = do
-  bracket (byteStringToSlice bs) freeSlice $ \slice -> do
-    bracket (grpcRawByteBufferCreate slice 1) grpcByteBufferDestroy f
-
 -- Creates a 'ByteBuffer'. We also return the slice we needed to allocate to
 -- create it. It is the caller's responsibility to free both when finished using
--- the byte buffer. In most cases, one should prefer to use
--- 'withByteStringAsByteBuffer' if possible.
+-- the byte buffer.
 createByteBuffer :: B.ByteString -> IO (ByteBuffer, Slice)
 createByteBuffer bs = do
   slice <- byteStringToSlice bs

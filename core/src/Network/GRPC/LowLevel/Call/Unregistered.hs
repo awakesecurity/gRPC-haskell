@@ -9,7 +9,6 @@ import Network.GRPC.LowLevel.GRPC (
   grpcDebug,
  )
 import qualified Network.GRPC.Unsafe as C
-import qualified Network.GRPC.Unsafe.Op as C
 import System.Clock (TimeSpec)
 
 -- | Represents one unregistered GRPC call on the server.  Contains pointers to
@@ -26,10 +25,6 @@ data ServerCall = ServerCall
 convertCall :: ServerCall -> Reg.ServerCall ()
 convertCall ServerCall{..} =
   Reg.ServerCall unsafeSC callCQ metadata () callDeadline
-
-serverCallCancel :: ServerCall -> C.StatusCode -> String -> IO ()
-serverCallCancel sc code reason =
-  C.grpcCallCancelWithStatus (unsafeSC sc) code reason C.reserved
 
 debugServerCall :: ServerCall -> IO ()
 #ifdef DEBUG

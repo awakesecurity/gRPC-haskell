@@ -1,7 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE KindSignatures #-}
-{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE RecordWildCards #-}
@@ -279,46 +278,3 @@ defaultOptions =
 
 serverLoop :: ServerOptions -> IO ()
 serverLoop _opts = fail "Registered method-based serverLoop NYI"
-
-{-
-  withGRPC $ \grpc ->
-    withServer grpc (mkConfig opts) $ \server -> do
-      let rmsN = zip (optNormalHandlers opts) $ normalMethods server
-      let rmsCS = zip (optClientStreamHandlers opts) $ cstreamingMethods server
-      let rmsSS = zip (optServerStreamHandlers opts) $ sstreamingMethods server
-      let rmsB = zip (optBiDiStreamHandlers opts) $ bidiStreamingMethods server
-      --TODO: Perhaps assert that no methods disappeared after registration.
-      let loop :: forall a. (Handler a, RegisteredMethod a) -> IO ()
-          loop = handleLoop server
-      asyncsN <- mapM async $ map loop rmsN
-      asyncsCS <- mapM async $ map loop rmsCS
-      asyncsSS <- mapM async $ map loop rmsSS
-      asyncsB <- mapM async $ map loop rmsB
-      asyncUnk <- async $ loopWError 0 $ unknownHandler server
-      waitAnyCancel $ asyncUnk : asyncsN ++ asyncsCS ++ asyncsSS ++ asyncsB
-      return ()
-  where
-    mkConfig ServerOptions{..} =
-      ServerConfig
-        {  host = "localhost"
-         , port = optServerPort
-         , methodsToRegisterNormal = map handlerMethodName optNormalHandlers
-         , methodsToRegisterClientStreaming =
-             map handlerMethodName optClientStreamHandlers
-         , methodsToRegisterServerStreaming =
-             map handlerMethodName optServerStreamHandlers
-         , methodsToRegisterBiDiStreaming =
-             map handlerMethodName optBiDiStreamHandlers
-         , serverArgs =
-             ([CompressionAlgArg GrpcCompressDeflate | optUseCompression]
-              ++
-              [UserAgentPrefix optUserAgentPrefix
-               , UserAgentSuffix optUserAgentSuffix])
-        }
-    unknownHandler s =
-      --TODO: is this working?
-      U.serverHandleNormalCall s mempty $ \call _ -> do
-        logMsg $ "Requested unknown endpoint: " ++ show (U.callMethod call)
-        return ("", mempty, StatusNotFound,
-                StatusDetails "Unknown method")
--}
